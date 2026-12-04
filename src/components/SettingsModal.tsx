@@ -9,7 +9,10 @@ import {
   type GameSettings,
   type GraphicsQuality,
   type HudSnapshot,
+  type RenderStyle,
+  type ShadowQuality,
   type TimePreset,
+  type WeatherPreset,
 } from '../game/types';
 
 interface SettingsModalProps {
@@ -21,7 +24,7 @@ interface SettingsModalProps {
   onPlayClick: () => void;
 }
 
-type SettingsTab = 'graphics' | 'atmosphere' | 'character' | 'controls';
+type SettingsTab = 'graphics' | 'shaders' | 'atmosphere' | 'character' | 'controls';
 
 const QUALITY_PRESETS: Array<{ id: GraphicsQuality; label: string; chunks: number; clouds: CloudQuality }> = [
   { id: 'low', label: 'Low', chunks: 2, clouds: 'standard' },
@@ -37,6 +40,14 @@ const TIME_PRESETS: Array<{ id: TimePreset; label: string }> = [
   { id: 'golden', label: 'Golden Hour' },
   { id: 'dusk', label: 'Dusk' },
   { id: 'night', label: 'Night' },
+];
+
+const WEATHER_MODES: Array<{ id: WeatherPreset; label: string }> = [
+  { id: 'auto', label: 'Dynamic Auto' },
+  { id: 'clear', label: 'Clear Sky' },
+  { id: 'rain', label: 'Rain' },
+  { id: 'storm', label: 'Lightning Storm' },
+  { id: 'snow', label: 'Snowfall' },
 ];
 
 export function SettingsModal({
@@ -63,6 +74,10 @@ export function SettingsModal({
       chunkRadius: preset.chunks,
       cloudQuality: preset.clouds,
       shadowsEnabled: preset.id !== 'low',
+      shadowQuality: preset.id === 'low' ? 'low' : preset.id === 'medium' ? 'medium' : 'high',
+      ssaoEnabled: preset.id === 'high' || preset.id === 'ultra',
+      bloomEnabled: preset.id !== 'low',
+      godRaysEnabled: preset.id !== 'low',
     });
   };
 
@@ -110,6 +125,34 @@ export function SettingsModal({
     onChange({ ...DEFAULT_SETTINGS });
   };
 
+  const renderToggle = (
+    title: string,
+    desc: string,
+    active: boolean,
+    onToggle: () => void,
+  ) => (
+    <div className="flex items-center justify-between border-t border-white/8 pt-4">
+      <div>
+        <div className="text-sm font-medium text-white">{title}</div>
+        <div className="text-xs text-[#8da196]">{desc}</div>
+      </div>
+      <button
+        type="button"
+        onClick={() => {
+          onPlayClick();
+          onToggle();
+        }}
+        className={`min-w-[68px] rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors ${
+          active
+            ? 'border-[#e2a03f] bg-[#e2a03f] text-[#0b1210]'
+            : 'border-white/12 bg-white/5 text-[#b4c4bb]'
+        }`}
+      >
+        {active ? 'On' : 'Off'}
+      </button>
+    </div>
+  );
+
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-[#060a08]/80 p-4 sm:p-6"
@@ -125,7 +168,7 @@ export function SettingsModal({
               Settings
             </h2>
             <p className="mt-0.5 text-xs text-[#9cb0a5]">
-              Graphics, chunk cache, aurora sky, Minecraft skins, and multiplayer
+              PBR &amp; Anime shaders, SSAO, Neo Bloom, weather, Foot IK, skins, and multiplayer
             </p>
           </div>
           <button
@@ -146,8 +189,9 @@ export function SettingsModal({
           {(
             [
               { id: 'graphics', label: 'Graphics & Cache' },
-              { id: 'atmosphere', label: 'Sky & Aurora' },
-              { id: 'character', label: 'Skin & Multiplayer' },
+              { id: 'shaders', label: 'Shaders & Post-FX' },
+              { id: 'atmosphere', label: 'Weather & Sky' },
+              { id: 'character', label: 'Skin & MP' },
               { id: 'controls', label: 'Controls & Audio' },
             ] as const
           ).map((item) => (
@@ -238,47 +282,19 @@ export function SettingsModal({
                 />
               </div>
 
-              <div className="flex items-center justify-between border-t border-white/8 pt-4">
-                <div>
-                  <div className="text-sm font-medium text-white">Real-Time Sun Shadows</div>
-                  <div className="text-xs text-[#8da196]">Soft terrain and forest canopy shadows</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onPlayClick();
-                    update('shadowsEnabled', !settings.shadowsEnabled);
-                  }}
-                  className={`min-w-[68px] rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors ${
-                    settings.shadowsEnabled
-                      ? 'border-[#e2a03f] bg-[#e2a03f] text-[#0b1210]'
-                      : 'border-white/12 bg-white/5 text-[#b4c4bb]'
-                  }`}
-                >
-                  {settings.shadowsEnabled ? 'On' : 'Off'}
-                </button>
-              </div>
+              {renderToggle(
+                'GTA-Style Minimap',
+                'Show bottom-left rotating topographic radar',
+                settings.showMinimap,
+                () => update('showMinimap', !settings.showMinimap),
+              )}
 
-              <div className="flex items-center justify-between border-t border-white/8 pt-4">
-                <div>
-                  <div className="text-sm font-medium text-white">GTA-Style Minimap</div>
-                  <div className="text-xs text-[#8da196]">Show bottom-left topographic radar</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onPlayClick();
-                    update('showMinimap', !settings.showMinimap);
-                  }}
-                  className={`min-w-[68px] rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors ${
-                    settings.showMinimap
-                      ? 'border-[#e2a03f] bg-[#e2a03f] text-[#0b1210]'
-                      : 'border-white/12 bg-white/5 text-[#b4c4bb]'
-                  }`}
-                >
-                  {settings.showMinimap ? 'On' : 'Off'}
-                </button>
-              </div>
+              {renderToggle(
+                'F3 Debug Panel',
+                'Minecraft-style live FPS, Chunk, Foot IK, and GPU telemetry',
+                settings.showDebugPanel,
+                () => update('showDebugPanel', !settings.showDebugPanel),
+              )}
 
               {/* Auto Remove Cache & GPU Memory */}
               <div className="space-y-3 border-t border-white/8 pt-4">
@@ -286,7 +302,7 @@ export function SettingsModal({
                   <div>
                     <div className="text-sm font-medium text-white">Auto Remove Cache</div>
                     <div className="text-xs text-[#8da196]">
-                      Automatically frees distant chunk geometries & GPU buffers
+                      Automatically frees distant chunk geometries &amp; GPU buffers
                     </div>
                   </div>
                   <button
@@ -354,9 +370,171 @@ export function SettingsModal({
             </>
           )}
 
+          {tab === 'shaders' && (
+            <>
+              <div>
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-sm font-medium text-white">Render Visual Style</span>
+                  <span className="font-mono-tabular text-xs text-[#e2a03f]">
+                    {settings.renderStyle === 'anime' ? 'ANIME CEL' : 'REALISTIC PBR'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { id: 'realistic', label: 'Realistic PBR + Normal Map' },
+                      { id: 'anime', label: 'Anime Cel-Shaded Graphics' },
+                    ] as Array<{ id: RenderStyle; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        onPlayClick();
+                        update('renderStyle', opt.id);
+                      }}
+                      className={`rounded-lg border py-2.5 text-xs font-medium transition-colors ${
+                        settings.renderStyle === opt.id
+                          ? 'border-[#e2a03f] bg-[#e2a03f]/15 text-[#f6c87a]'
+                          : 'border-white/10 bg-white/4 text-[#b4c4bb] hover:bg-white/8 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {renderToggle(
+                'SSAO (Ambient Occlusion)',
+                'Contact crevice depth occlusion across terrain, cabins & trees',
+                settings.ssaoEnabled,
+                () => update('ssaoEnabled', !settings.ssaoEnabled),
+              )}
+
+              {renderToggle(
+                'Neo Bloom Shader',
+                'Luminous HDR bloom on sun disc, aurora, beacons, lightning & fire',
+                settings.bloomEnabled,
+                () => update('bloomEnabled', !settings.bloomEnabled),
+              )}
+
+              {renderToggle(
+                'Screen-Space God Rays',
+                'Radial sunlight scattering beams through mountain ridges',
+                settings.godRaysEnabled,
+                () => update('godRaysEnabled', !settings.godRaysEnabled),
+              )}
+
+              {renderToggle(
+                'Optical Lens Flare',
+                'Anamorphic sun streak and chromatic aperture ghosts',
+                settings.lensFlareEnabled,
+                () => update('lensFlareEnabled', !settings.lensFlareEnabled),
+              )}
+
+              {renderToggle(
+                'Volumetric Light Cones',
+                'Atmospheric sun shafts & volumetric tactical flashlight beam',
+                settings.volumetricLightEnabled,
+                () => update('volumetricLightEnabled', !settings.volumetricLightEnabled),
+              )}
+
+              {renderToggle(
+                'SEUS Underwater Refraction & Absorption',
+                'Liquid screen refraction, caustic sun shafts & Beer-Lambert depth tint when submerged',
+                settings.underwaterFxEnabled,
+                () => update('underwaterFxEnabled', !settings.underwaterFxEnabled),
+              )}
+
+              {renderToggle(
+                'Submerged Riverbed Caustics',
+                'Animated dual-layer water caustics & shoreline wetness on riverbeds',
+                settings.causticsEnabled,
+                () => update('causticsEnabled', !settings.causticsEnabled),
+              )}
+
+              <div className="space-y-3 border-t border-white/8 pt-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="text-sm font-medium text-white">Shadow Map &amp; Resolution</div>
+                    <div className="text-xs text-[#8da196]">PCF Soft Shadow Map resolution</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onPlayClick();
+                      update('shadowsEnabled', !settings.shadowsEnabled);
+                    }}
+                    className={`min-w-[68px] rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors ${
+                      settings.shadowsEnabled
+                        ? 'border-[#e2a03f] bg-[#e2a03f] text-[#0b1210]'
+                        : 'border-white/12 bg-white/5 text-[#b4c4bb]'
+                    }`}
+                  >
+                    {settings.shadowsEnabled ? 'On' : 'Off'}
+                  </button>
+                </div>
+
+                {settings.shadowsEnabled && (
+                  <div className="grid grid-cols-3 gap-2">
+                    {(['low', 'medium', 'high'] as ShadowQuality[]).map((sq) => (
+                      <button
+                        key={sq}
+                        type="button"
+                        onClick={() => {
+                          onPlayClick();
+                          update('shadowQuality', sq);
+                        }}
+                        className={`rounded-lg border py-2 text-xs font-medium capitalize transition-colors ${
+                          settings.shadowQuality === sq
+                            ? 'border-[#e2a03f] bg-[#e2a03f]/15 text-[#f6c87a]'
+                            : 'border-white/10 bg-white/4 text-[#b4c4bb] hover:bg-white/8'
+                        }`}
+                      >
+                        {sq} ({sq === 'low' ? '1024' : sq === 'medium' ? '1536' : '2048'})
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
           {tab === 'atmosphere' && (
             <>
               <div>
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-sm font-medium text-white">Weather Simulation</span>
+                  <span className="font-mono-tabular text-xs text-[#38bdf8]">
+                    {hud.weatherLabel}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                  {WEATHER_MODES.map((w) => (
+                    <button
+                      key={w.id}
+                      type="button"
+                      onClick={() => {
+                        onPlayClick();
+                        update('weatherPreset', w.id);
+                      }}
+                      className={`rounded-lg border py-2 text-xs font-medium transition-colors ${
+                        settings.weatherPreset === w.id
+                          ? 'border-[#e2a03f] bg-[#e2a03f]/15 text-[#f6c87a]'
+                          : 'border-white/10 bg-white/4 text-[#b4c4bb] hover:bg-white/8 hover:text-white'
+                      }`}
+                    >
+                      {w.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-1.5 text-[11px] text-[#8da196]">
+                  Thunderstorms spawn random 3D lightning bolts that can strike and ignite trees, spreading wildfire embers across nearby pine groves.
+                </p>
+              </div>
+
+              <div className="border-t border-white/8 pt-4">
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-sm font-medium text-white">Time of Day</span>
                   <span className="font-mono-tabular text-xs text-[#9cb0a5]">
@@ -384,35 +562,19 @@ export function SettingsModal({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between border-t border-white/8 pt-4">
-                <div>
-                  <div className="text-sm font-medium text-white">Dynamic Day-Night Cycle</div>
-                  <div className="text-xs text-[#8da196]">
-                    Continuously advance sun elevation and starlight
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onPlayClick();
-                    update('autoDayCycle', !settings.autoDayCycle);
-                  }}
-                  className={`min-w-[68px] rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors ${
-                    settings.autoDayCycle
-                      ? 'border-[#e2a03f] bg-[#e2a03f] text-[#0b1210]'
-                      : 'border-white/12 bg-white/5 text-[#b4c4bb]'
-                  }`}
-                >
-                  {settings.autoDayCycle ? 'On' : 'Off'}
-                </button>
-              </div>
+              {renderToggle(
+                'Dynamic Day-Night Cycle',
+                'Continuously advance sun elevation and starlight',
+                settings.autoDayCycle,
+                () => update('autoDayCycle', !settings.autoDayCycle),
+              )}
 
               <div className="space-y-3 border-t border-white/8 pt-4">
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="text-sm font-medium text-white">Aurora Borealis Sky Shader</div>
                     <div className="text-xs text-[#8da196]">
-                      Shimmering emerald and violet polar curtains at dusk & night
+                      Shimmering emerald and violet polar curtains at dusk &amp; night
                     </div>
                   </div>
                   <button
@@ -513,7 +675,7 @@ export function SettingsModal({
               <div>
                 <div className="mb-2 flex items-center justify-between">
                   <label htmlFor="fog-dens" className="text-sm font-medium text-white">
-                    Atmospheric Mist & Fog
+                    Atmospheric Mist &amp; Fog
                   </label>
                   <span className="font-mono-tabular text-xs text-[#e2a03f]">
                     {Math.round(settings.fogDensity * 100)}%
@@ -535,7 +697,6 @@ export function SettingsModal({
 
           {tab === 'character' && (
             <>
-              {/* Minecraft Skin Preset Selection */}
               <div>
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-sm font-medium text-white">Minecraft Character Skin</span>
@@ -583,7 +744,6 @@ export function SettingsModal({
                   })}
                 </div>
 
-                {/* Upload Custom Minecraft 64x64 / 64x32 PNG Skin */}
                 <label className="mt-3 flex cursor-pointer items-center justify-between rounded-lg border border-dashed border-white/20 bg-[#080e0c] px-4 py-3 text-xs transition-colors hover:border-[#e2a03f]">
                   <div className="flex items-center gap-2.5">
                     <Upload className="h-4 w-4 text-[#e2a03f]" />
@@ -594,7 +754,7 @@ export function SettingsModal({
                           : 'Upload Minecraft Skin (.png 64×64 or 64×32)'}
                       </div>
                       <div className="text-[11px] text-[#8da196]">
-                        Works offline & syncs automatically in multiplayer
+                        Works offline &amp; syncs automatically in multiplayer
                       </div>
                     </div>
                   </div>
@@ -607,7 +767,13 @@ export function SettingsModal({
                 </label>
               </div>
 
-              {/* Multiplayer Settings */}
+              {renderToggle(
+                'Ground-Adaptive Foot IK',
+                'Dynamically adjusts pelvis & foot elevation on steep alpine slopes',
+                settings.footIkEnabled,
+                () => update('footIkEnabled', !settings.footIkEnabled),
+              )}
+
               <div className="space-y-4 border-t border-white/8 pt-4">
                 <div className="flex items-center justify-between">
                   <div>
@@ -717,32 +883,18 @@ export function SettingsModal({
                 />
               </div>
 
-              <div className="flex items-center justify-between border-t border-white/8 pt-4">
-                <div>
-                  <div className="text-sm font-medium text-white">Invert Vertical Look</div>
-                  <div className="text-xs text-[#8da196]">Flip upward/downward camera pitch</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onPlayClick();
-                    update('invertY', !settings.invertY);
-                  }}
-                  className={`min-w-[68px] rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors ${
-                    settings.invertY
-                      ? 'border-[#e2a03f] bg-[#e2a03f] text-[#0b1210]'
-                      : 'border-white/12 bg-white/5 text-[#b4c4bb]'
-                  }`}
-                >
-                  {settings.invertY ? 'On' : 'Off'}
-                </button>
-              </div>
+              {renderToggle(
+                'Invert Vertical Look',
+                'Flip upward/downward camera pitch',
+                settings.invertY,
+                () => update('invertY', !settings.invertY),
+              )}
 
               <div className="space-y-4 border-t border-white/8 pt-4">
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="text-sm font-medium text-white">Master Audio</div>
-                    <div className="text-xs text-[#8da196]">Procedural wind, footsteps & chimes</div>
+                    <div className="text-xs text-[#8da196]">Wind, rain, thunder, footsteps &amp; chimes</div>
                   </div>
                   <button
                     type="button"
@@ -763,7 +915,7 @@ export function SettingsModal({
                 <div>
                   <div className="mb-2 flex items-center justify-between">
                     <label htmlFor="amb-vol" className="text-sm font-medium text-white">
-                      Forest Wind Ambience
+                      Wind &amp; Rain Ambience
                     </label>
                     <span className="font-mono-tabular text-xs text-[#e2a03f]">
                       {Math.round(settings.ambientVolume * 100)}%
@@ -784,7 +936,7 @@ export function SettingsModal({
                 <div>
                   <div className="mb-2 flex items-center justify-between">
                     <label htmlFor="sfx-vol" className="text-sm font-medium text-white">
-                      Footsteps & Beacon SFX
+                      Thunder, Footsteps &amp; Chimes
                     </label>
                     <span className="font-mono-tabular text-xs text-[#e2a03f]">
                       {Math.round(settings.sfxVolume * 100)}%

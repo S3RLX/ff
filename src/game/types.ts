@@ -4,6 +4,16 @@ export type GraphicsQuality = 'low' | 'medium' | 'high' | 'ultra';
 
 export type CloudQuality = 'off' | 'standard' | 'high';
 
+export type RenderStyle = 'realistic' | 'anime';
+
+export type WeatherPreset = 'clear' | 'rain' | 'storm' | 'snow' | 'auto';
+
+export type TerrainPreset = 'alpine' | 'valley' | 'rivers';
+
+export type GameMode = 'expedition' | 'creative';
+
+export type ShadowQuality = 'low' | 'medium' | 'high';
+
 export type TimePreset =
   | 'dawn'
   | 'morning'
@@ -22,7 +32,11 @@ export type BuiltinSkinId =
   | 'shadow_walker';
 
 export interface GameSettings {
+  worldName: string;
+  gameMode: GameMode;
+  terrainPreset: TerrainPreset;
   quality: GraphicsQuality;
+  renderStyle: RenderStyle;
   chunkRadius: number; // 2 to 5
   cloudQuality: CloudQuality;
   cloudCoverage: number; // 0.15 to 0.85
@@ -30,6 +44,17 @@ export interface GameSettings {
   auroraIntensity: number; // 0.2 to 2.0
   fogDensity: number; // 0.3 to 1.8 multiplier
   shadowsEnabled: boolean;
+  shadowQuality: ShadowQuality;
+  ssaoEnabled: boolean;
+  bloomEnabled: boolean;
+  godRaysEnabled: boolean;
+  lensFlareEnabled: boolean;
+  volumetricLightEnabled: boolean;
+  underwaterFxEnabled: boolean;
+  causticsEnabled: boolean;
+  weatherPreset: WeatherPreset;
+  footIkEnabled: boolean;
+  showDebugPanel: boolean;
   fov: number; // 60 to 100
   timePreset: TimePreset;
   autoDayCycle: boolean;
@@ -48,6 +73,26 @@ export interface GameSettings {
   playerName: string;
   roomId: string;
   multiplayerEnabled: boolean;
+}
+
+export interface WorldSlot {
+  id: string;
+  name: string;
+  seed: number;
+  terrainPreset: TerrainPreset;
+  gameMode: GameMode;
+  weatherPreset: WeatherPreset;
+  renderStyle: RenderStyle;
+  timePreset: TimePreset;
+  createdAt: number;
+  lastPlayedAt: number;
+}
+
+export interface CharacterLogEntry {
+  id: string;
+  timeLabel: string;
+  category: 'biome' | 'beacon' | 'weather' | 'fire' | 'move' | 'villager' | 'system';
+  message: string;
 }
 
 export interface RemotePlayerSummary {
@@ -73,6 +118,28 @@ export interface MapVillagePin {
   name: string;
 }
 
+export interface DebugTelemetry {
+  fps: number;
+  frameTimeMs: number;
+  chunkX: number;
+  chunkZ: number;
+  chunkLocalX: number;
+  chunkLocalZ: number;
+  posY: number;
+  pitchDeg: number;
+  weatherLabel: string;
+  sunElevationDeg: number;
+  activeFires: number;
+  burnedTrees: number;
+  lightningCount: number;
+  particleCount: number;
+  footIkLeft: number;
+  footIkRight: number;
+  distanceTraveledM: number;
+  rendererMode: string;
+  renderStyle: RenderStyle;
+}
+
 export interface HudSnapshot {
   altitudeMeters: number;
   headingDeg: number;
@@ -82,6 +149,8 @@ export interface HudSnapshot {
   yawRad: number;
   speedKmh: number;
   inWater: boolean;
+  underwater: boolean;
+  underwaterDepth: number;
   activeChunks: number;
   cachedDisposedChunks: number;
   gpuGeometries: number;
@@ -91,16 +160,23 @@ export interface HudSnapshot {
   nearestBeaconDist: number | null;
   nearestBeaconBearing: number | null;
   canActivateBeacon: boolean;
+  nearbyVillager: { name: string; role: string; distance: number } | null;
+  villagerCount: number;
   stamina: number; // 0 to 100
   isSprinting: boolean;
   flashlightOn: boolean;
   batteryPct: number;
   timeOfDayNormalized: number;
   biomeLabel: string;
+  biomeAtmosphereTag: string;
+  weatherLabel: string;
+  activeFires: number;
   pointerLocked: boolean;
   beacons: MapBeaconPin[];
   villages: MapVillagePin[];
   remotePlayers: RemotePlayerSummary[];
+  characterLogs: CharacterLogEntry[];
+  debug: DebugTelemetry;
 }
 
 export interface ChatMessageItem {
@@ -112,7 +188,11 @@ export interface ChatMessageItem {
 }
 
 export const DEFAULT_SETTINGS: GameSettings = {
+  worldName: 'Alpine Frontier',
+  gameMode: 'expedition',
+  terrainPreset: 'alpine',
   quality: 'high',
+  renderStyle: 'realistic',
   chunkRadius: 3,
   cloudQuality: 'high',
   cloudCoverage: 0.48,
@@ -120,6 +200,17 @@ export const DEFAULT_SETTINGS: GameSettings = {
   auroraIntensity: 1.35,
   fogDensity: 0.85,
   shadowsEnabled: true,
+  shadowQuality: 'high',
+  ssaoEnabled: true,
+  bloomEnabled: true,
+  godRaysEnabled: true,
+  lensFlareEnabled: true,
+  volumetricLightEnabled: true,
+  underwaterFxEnabled: true,
+  causticsEnabled: true,
+  weatherPreset: 'auto',
+  footIkEnabled: true,
+  showDebugPanel: false,
   fov: 74,
   timePreset: 'dusk',
   autoDayCycle: false,

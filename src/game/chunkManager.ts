@@ -8,6 +8,7 @@ import {
   type BeaconModel,
   type SharedFoliageAssets,
 } from './models';
+import { attachPbrAndAnimeShader } from './shaders';
 import type { ProceduralTextureSet } from './textures';
 import type { GraphicsQuality } from './types';
 
@@ -24,6 +25,18 @@ export interface WorldBeacon {
   z: number;
   activated: boolean;
   model: BeaconModel;
+}
+
+export interface TreeInstanceRecord {
+  id: string;
+  chunkKey: string;
+  x: number;
+  y: number;
+  z: number;
+  scale: number;
+  kind: 'pine' | 'birch';
+  instanceIndex: number;
+  burned: boolean;
 }
 
 export interface DynamicPhysicsProp {
@@ -44,12 +57,19 @@ interface ChunkData {
   terrainGeo: THREE.BufferGeometry;
   waterGeo?: THREE.BufferGeometry;
   colliders: CircleCollider[];
+  trees: TreeInstanceRecord[];
+  pineTrunksInst?: THREE.InstancedMesh;
+  pineCrownsInst?: THREE.InstancedMesh;
+  birchTrunksInst?: THREE.InstancedMesh;
+  birchCrownsInst?: THREE.InstancedMesh;
   beacon?: WorldBeacon;
   village?: VillageSpec;
 }
 
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
+const _charredCrown = new THREE.Color('#1d1917');
+const _charredTrunk = new THREE.Color('#211a16');
 const _normal = { x: 0, y: 1, z: 0 };
 
 export class ChunkManager {
@@ -57,6 +77,7 @@ export class ChunkManager {
   private sampler: TerrainSampler;
   private textures: ProceduralTextureSet;
   private foliage: SharedFoliageAssets;
+  private animeUniform: { value: number };
   private isSoftwareGl: boolean;
 
   private terrainMat: THREE.MeshStandardMaterial;
@@ -65,6 +86,7 @@ export class ChunkManager {
 
   private chunks = new Map<string, ChunkData>();
   private activatedBeaconIds = new Set<string>();
+  private burnedTreeIds = new Set<string>();
   private generationQueue: Array<{ cx: number; cz: number; distSq: number }> = [];
   private dynamicProps: DynamicPhysicsProp[] = [];
   private lastCenterCx = Number.NaN;
@@ -82,60 +104,249 @@ export class ChunkManager {
     sampler: TerrainSampler,
     textures: ProceduralTextureSet,
     foliage: SharedFoliageAssets,
+    animeUniform: { value: number },
     isSoftwareGl: boolean,
   ) {
     this.scene = scene;
     this.sampler = sampler;
     this.textures = textures;
     this.foliage = foliage;
+    this.animeUniform = animeUniform;
     this.isSoftwareGl = isSoftwareGl;
 
-    // Terrain PBR Material with wet shoreline darkening & micro-slope contrast shader
+    // Terrain PBR Material with Tangent-Space Normal Map, Roughness Map, Wet Shoreline, Underwater Caustics & Anime Mode
     this.terrainMat = new THREE.MeshStandardMaterial({
       map: textures.terrainAlbedo,
-      bumpMap: textures.terrainBump,
-      bumpScale: 0.14,
+      normalMap: textures.terrainNormal,
+      normalScale: new THREE.Vector2(1.18, 1.18),
+      roughnessMap: textures.terrainRoughness,
       vertexColors: true,
       roughness: 0.9,
       metalness: 0.02,
     });
-
-    // Flowing River & Lake PBR Shader
-    this.waterMat = new THREE.MeshStandardMaterial({
-      color: '#195666',
-      normalMap: textures.waterNormal,
-      normalScale: new THREE.Vector2(0.75, 0.75),
-      roughness: 0.11,
-      metalness: 0.28,
-      transparent: true,
-      opacity: 0.84,
-    });
-    this.waterMat.onBeforeCompile = (shader) => {
+    this.terrainMat.customProgramCacheKey = () => 'terrain_pbr_caustics_anime_v2';
+    this.terrainMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uAnimeMode = this.animeUniform;
       shader.uniforms.uWaterTime = { value: 0 };
-      this.waterMat.userData.waterShader = shader;
+      shader.uniforms.uWaterLevel = { value: WATER_LEVEL };
+      shader.uniforms.uCausticsMap = { value: textures.waterCaustics };
+      shader.uniforms.uCausticsEnabled = { value: 1.0 };
+      shader.uniforms.uSunStrength = { value: 1.0 };
+      this.terrainMat.userData.terrainShader = shader;
+
       shader.vertexShader =
-        'uniform float uWaterTime;\n' +
+        'varying vec3 vTerrainWorldPos;\n' +
         shader.vertexShader.replace(
           '#include <begin_vertex>',
           `
           #include <begin_vertex>
-          float wave = sin(position.x * 0.45 + uWaterTime * 2.1) * cos(position.z * 0.42 - uWaterTime * 1.7) * 0.06;
-          transformed.y += wave;
+          vTerrainWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+          `,
+        );
+
+      shader.fragmentShader =
+        `
+        uniform float uAnimeMode;
+        uniform float uWaterTime;
+        uniform float uWaterLevel;
+        uniform sampler2D uCausticsMap;
+        uniform float uCausticsEnabled;
+        uniform float uSunStrength;
+        varying vec3 vTerrainWorldPos;
+        ` +
+        shader.fragmentShader
+          .replace(
+            '#include <color_fragment>',
+            `
+            #include <color_fragment>
+            float shoreDist = vTerrainWorldPos.y - uWaterLevel;
+            float wetMask = 1.0 - smoothstep(-0.35, 0.48, shoreDist);
+            diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.58, 0.64, 0.66), wetMask * 0.72);
+            `,
+          )
+          .replace(
+            '#include <roughnessmap_fragment>',
+            `
+            #include <roughnessmap_fragment>
+            float wetGloss = 1.0 - smoothstep(-0.2, 0.42, vTerrainWorldPos.y - uWaterLevel);
+            roughnessFactor = mix(roughnessFactor, 0.16, wetGloss * 0.85);
+            `,
+          )
+          .replace(
+            '#include <opaque_fragment>',
+            `
+            float subDepth = uWaterLevel - vTerrainWorldPos.y;
+            if (subDepth > 0.02) {
+              float absorb = 1.0 - exp(-subDepth * 0.24);
+              outgoingLight = mix(outgoingLight, outgoingLight * vec3(0.32, 0.76, 0.84), absorb * 0.82);
+              if (uCausticsEnabled > 0.5) {
+                vec2 cUv1 = vTerrainWorldPos.xz * 0.145 + vec2(uWaterTime * 0.042, -uWaterTime * 0.031);
+                vec2 cUv2 = vTerrainWorldPos.xz * 0.185 + vec2(-uWaterTime * 0.034, uWaterTime * 0.048);
+                vec3 c1 = texture2D(uCausticsMap, cUv1).rgb;
+                vec3 c2 = texture2D(uCausticsMap, cUv2).rgb;
+                float caustic = min(c1.b, c2.b) * 1.85 + (c1.b + c2.b) * 0.22;
+                float depthFade = exp(-subDepth * 0.18) * smoothstep(0.02, 0.28, subDepth);
+                outgoingLight += vec3(0.45, 0.88, 1.0) * caustic * depthFade * (0.28 + 0.92 * uSunStrength);
+              }
+            }
+            if (uAnimeMode > 0.5) {
+              float lum = dot(outgoingLight, vec3(0.299, 0.587, 0.114));
+              float celStep = lum < 0.16 ? 0.14 : (lum < 0.44 ? 0.42 : (lum < 0.78 ? 0.82 : 1.08));
+              vec3 celTint = outgoingLight * (celStep / max(lum, 0.045));
+              float rim = pow(1.0 - saturate(dot(normal, normalize(vViewPosition))), 3.2);
+              celTint += vec3(0.20, 0.24, 0.30) * rim * (0.35 + lum);
+              float avg = (celTint.r + celTint.g + celTint.b) / 3.0;
+              celTint = mix(vec3(avg), celTint, 1.24);
+              outgoingLight = mix(outgoingLight, celTint, 0.86);
+            }
+            #include <opaque_fragment>
+            `,
+          );
+    };
+
+    // SEUS-Inspired Flowing River & Alpine Lake Water Shader (Multi-wave Gerstner, Fresnel Reflection, Solar Glint & Underwater Underside)
+    this.waterMat = new THREE.MeshStandardMaterial({
+      color: '#1b6d7c',
+      normalMap: textures.waterNormal,
+      normalScale: new THREE.Vector2(1.05, 1.05),
+      roughness: 0.07,
+      metalness: 0.18,
+      transparent: true,
+      opacity: 0.84,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.waterMat.customProgramCacheKey = () => 'seus_water_v2';
+    this.waterMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uWaterTime = { value: 0 };
+      shader.uniforms.uAnimeMode = this.animeUniform;
+      shader.uniforms.uSunDir = { value: new THREE.Vector3(0.4, 0.5, -0.7).normalize() };
+      shader.uniforms.uSunColor = { value: new THREE.Color('#fff2d6') };
+      shader.uniforms.uHorizonColor = { value: new THREE.Color('#c8dce8') };
+      shader.uniforms.uCausticsMap = { value: textures.waterCaustics };
+      shader.uniforms.uCausticsEnabled = { value: 1.0 };
+      this.waterMat.userData.waterShader = shader;
+
+      shader.vertexShader =
+        `
+        uniform float uWaterTime;
+        varying vec3 vWaterWorldPos;
+        varying float vWaveCrest;
+        ` +
+        shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `
+          #include <begin_vertex>
+          vec3 wBase = (modelMatrix * vec4(position, 1.0)).xyz;
+          float w1 = sin(wBase.x * 0.42 + uWaterTime * 2.2 + wBase.z * 0.25) * 0.055;
+          float w2 = cos(wBase.z * 0.58 - uWaterTime * 1.75 + wBase.x * 0.31) * 0.042;
+          float w3 = sin((wBase.x - wBase.z) * 0.95 + uWaterTime * 3.1) * 0.018;
+          float totalWave = w1 + w2 + w3;
+          transformed.y += totalWave;
+          vWaveCrest = smoothstep(0.03, 0.105, totalWave);
+          vWaterWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+          `,
+        );
+
+      shader.fragmentShader =
+        `
+        uniform float uWaterTime;
+        uniform float uAnimeMode;
+        uniform vec3 uSunDir;
+        uniform vec3 uSunColor;
+        uniform vec3 uHorizonColor;
+        uniform sampler2D uCausticsMap;
+        uniform float uCausticsEnabled;
+        varying vec3 vWaterWorldPos;
+        varying float vWaveCrest;
+        ` +
+        shader.fragmentShader.replace(
+          '#include <opaque_fragment>',
+          `
+          vec3 viewVec = normalize(cameraPosition - vWaterWorldPos);
+          // Multi-frequency micro-ripple normal perturbation inspired by SEUS
+          float rx = sin(vWaterWorldPos.x * 2.4 + uWaterTime * 2.6) * cos(vWaterWorldPos.z * 2.1 - uWaterTime * 1.9);
+          float rz = cos(vWaterWorldPos.z * 2.7 + uWaterTime * 2.3) * sin(vWaterWorldPos.x * 1.9 + uWaterTime * 1.6);
+          vec3 rippleN = normalize(vec3(rx * 0.18, 1.0, rz * 0.18));
+          if (!gl_FrontFacing) rippleN = -rippleN;
+
+          float ndotv = clamp(dot(rippleN, viewVec), 0.0, 1.0);
+          float fresnel = pow(1.0 - ndotv, 3.8);
+
+          vec3 skyRefl = mix(uHorizonColor, vec3(0.42, 0.68, 0.92), 0.38);
+          vec3 reflDir = reflect(-viewVec, rippleN);
+          float sunSpec = pow(max(dot(reflDir, normalize(uSunDir)), 0.0), 140.0) * 2.6;
+          float wideGlint = pow(max(dot(reflDir, normalize(uSunDir)), 0.0), 18.0) * 0.25;
+
+          vec3 shallowTint = vec3(0.14, 0.56, 0.62);
+          vec3 deepTint = vec3(0.05, 0.24, 0.34);
+          vec3 waterBody = mix(shallowTint, deepTint, fresnel * 0.65);
+
+          if (gl_FrontFacing) {
+            outgoingLight = mix(outgoingLight * 0.45 + waterBody * 0.55, skyRefl, clamp(fresnel * 0.82, 0.06, 0.88));
+            outgoingLight += uSunColor * (sunSpec + wideGlint) * smoothstep(-0.04, 0.18, uSunDir.y);
+            // Subtle sunlit surface caustics & crest foam shimmer
+            if (uCausticsEnabled > 0.5) {
+              vec2 scUv = vWaterWorldPos.xz * 0.14 + vec2(uWaterTime * 0.03, uWaterTime * 0.025);
+              float sCaust = texture2D(uCausticsMap, scUv).b;
+              outgoingLight += vec3(0.28, 0.72, 0.82) * sCaust * 0.18 * (1.0 - fresnel);
+            }
+            outgoingLight += vec3(0.75, 0.9, 0.95) * vWaveCrest * 0.12;
+          } else {
+            // Underwater looking UP at surface -> Snell's window bright refraction!
+            float snell = smoothstep(0.22, 0.75, ndotv);
+            vec3 snellSky = mix(vec3(0.06, 0.36, 0.48), skyRefl * 0.92 + uSunColor * sunSpec * 0.7, snell);
+            outgoingLight = mix(outgoingLight, snellSky, 0.78);
+          }
+
+          if (uAnimeMode > 0.5) {
+            outgoingLight = mix(outgoingLight, vec3(0.18, 0.68, 0.92), 0.28);
+          }
+          #include <opaque_fragment>
           `,
         );
     };
 
     this.crateMat = new THREE.MeshStandardMaterial({
       map: textures.barkAlbedo,
+      normalMap: textures.barkNormal,
+      normalScale: new THREE.Vector2(0.9, 0.9),
       color: '#a3774c',
       roughness: 0.78,
       metalness: 0.04,
     });
+    attachPbrAndAnimeShader(this.crateMat, this.animeUniform);
+  }
+
+  public updateWaterAndTerrainEnvironment(
+    elapsed: number,
+    sunDir: THREE.Vector3,
+    sunElevation: number,
+    sunColor: THREE.Color,
+    horizonColor: THREE.Color,
+    causticsEnabled: boolean,
+  ): void {
+    const sunStrength = THREE.MathUtils.smoothstep(sunElevation, -0.05, 0.35);
+    if (this.terrainMat.userData.terrainShader) {
+      const u = this.terrainMat.userData.terrainShader.uniforms;
+      u.uWaterTime.value = elapsed;
+      u.uCausticsEnabled.value = causticsEnabled ? 1.0 : 0.0;
+      u.uSunStrength.value = sunStrength;
+    }
+    if (this.waterMat.userData.waterShader) {
+      const u = this.waterMat.userData.waterShader.uniforms;
+      u.uWaterTime.value = elapsed;
+      u.uSunDir.value.copy(sunDir);
+      u.uSunColor.value.copy(sunColor);
+      u.uHorizonColor.value.copy(horizonColor);
+      u.uCausticsEnabled.value = causticsEnabled ? 1.0 : 0.0;
+    }
   }
 
   public setSampler(sampler: TerrainSampler): void {
     this.clearAllChunks();
     this.activatedBeaconIds.clear();
+    this.burnedTreeIds.clear();
     this.sampler = sampler;
     this.lastCenterCx = Number.NaN;
     this.lastCenterCz = Number.NaN;
@@ -201,7 +412,6 @@ export class ChunkManager {
       }
     }
 
-    // Periodic Auto Cache Removal (frees GPU geometry & inactive distant chunks beyond keepRadius)
     if (this.autoCleanCache) {
       this.cacheCleanupTimer += dt;
       if (this.cacheCleanupTimer >= 3.0) {
@@ -210,7 +420,6 @@ export class ChunkManager {
       }
     }
 
-    // Animate beacon crystals
     for (const chunk of this.chunks.values()) {
       const dx = Math.abs(chunk.cx - cx);
       const dz = Math.abs(chunk.cz - cz);
@@ -291,6 +500,7 @@ export class ChunkManager {
 
     let hasWater = false;
     const colliders: CircleCollider[] = [];
+    const trees: TreeInstanceRecord[] = [];
 
     const colSand = new THREE.Color('#6b6352');
     const colRiverPebble = new THREE.Color('#4f5759');
@@ -358,7 +568,6 @@ export class ChunkManager {
     terrainMesh.castShadow = !this.isSoftwareGl;
     group.add(terrainMesh);
 
-    // River & Lake Water Plane
     let waterGeo: THREE.BufferGeometry | undefined;
     if (hasWater) {
       waterGeo = new THREE.PlaneGeometry(CHUNK_SIZE, CHUNK_SIZE, 12, 12);
@@ -369,14 +578,12 @@ export class ChunkManager {
       group.add(waterMesh);
     }
 
-    // Procedural Auto-Generated Alpine Village (cabins, watchtower, campfire, physics crates)
     if (village) {
       this.populateVillage(group, key, village, worldOriginX, worldOriginZ, colliders);
     }
 
-    // Procedural Trees, Boulders, and Ferns
-    const pineTransforms: Array<{ x: number; y: number; z: number; s: number; rot: number; tint: number }> = [];
-    const birchTransforms: Array<{ x: number; y: number; z: number; s: number; rot: number; tint: number }> = [];
+    const pineTransforms: Array<{ x: number; y: number; z: number; s: number; rot: number; tint: number; wx: number; wz: number }> = [];
+    const birchTransforms: Array<{ x: number; y: number; z: number; s: number; rot: number; tint: number; wx: number; wz: number }> = [];
     const boulderTransforms: Array<{ x: number; y: number; z: number; s: number; rot: number; tint: number }> = [];
     const fernTransforms: Array<{ x: number; y: number; z: number; s: number; rot: number; tint: number }> = [];
 
@@ -399,9 +606,9 @@ export class ChunkManager {
       const tint = this.sampler.hash2(cx + i * 2, cz + i * 3, 6);
 
       if (biome.height < 14 && biome.moisture > 0.52 && tint > 0.72) {
-        birchTransforms.push({ x: rx, y: biome.height - 0.12, z: rz, s: scale * 0.92, rot, tint });
+        birchTransforms.push({ x: rx, y: biome.height - 0.12, z: rz, s: scale * 0.92, rot, tint, wx, wz });
       } else {
-        pineTransforms.push({ x: rx, y: biome.height - 0.15, z: rz, s: scale, rot, tint });
+        pineTransforms.push({ x: rx, y: biome.height - 0.15, z: rz, s: scale, rot, tint, wx, wz });
       }
       colliders.push({ x: wx, z: wz, radius: 0.48 * scale });
     }
@@ -446,57 +653,105 @@ export class ChunkManager {
       fernTransforms.push({ x: rx, y: h - 0.06, z: rz, s: scale, rot, tint });
     }
 
+    let pineTrunksInst: THREE.InstancedMesh | undefined;
+    let pineCrownsInst: THREE.InstancedMesh | undefined;
     if (pineTransforms.length > 0) {
-      const trunks = new THREE.InstancedMesh(this.foliage.pineTrunkGeo, this.foliage.pineTrunkMat, pineTransforms.length);
-      const crowns = new THREE.InstancedMesh(this.foliage.pineCrownGeo, this.foliage.pineCrownMat, pineTransforms.length);
-      trunks.castShadow = !this.isSoftwareGl;
-      trunks.receiveShadow = true;
-      crowns.castShadow = !this.isSoftwareGl;
-      crowns.receiveShadow = true;
+      pineTrunksInst = new THREE.InstancedMesh(this.foliage.pineTrunkGeo, this.foliage.pineTrunkMat, pineTransforms.length);
+      pineCrownsInst = new THREE.InstancedMesh(this.foliage.pineCrownGeo, this.foliage.pineCrownMat, pineTransforms.length);
+      pineTrunksInst.castShadow = !this.isSoftwareGl;
+      pineTrunksInst.receiveShadow = true;
+      pineCrownsInst.castShadow = !this.isSoftwareGl;
+      pineCrownsInst.receiveShadow = true;
 
       for (let i = 0; i < pineTransforms.length; i++) {
         const t = pineTransforms[i];
+        const treeId = `${key}:p:${i}`;
+        const burned = this.burnedTreeIds.has(treeId);
         _dummy.position.set(t.x, t.y, t.z);
         _dummy.rotation.set(0, t.rot, 0);
         _dummy.scale.set(t.s, t.s * (0.9 + t.tint * 0.28), t.s);
         _dummy.updateMatrix();
-        trunks.setMatrixAt(i, _dummy.matrix);
-        crowns.setMatrixAt(i, _dummy.matrix);
-        _color.setHSL(0.32 + t.tint * 0.05, 0.36 + t.tint * 0.14, 0.18 + t.tint * 0.1);
-        crowns.setColorAt(i, _color);
+        pineTrunksInst.setMatrixAt(i, _dummy.matrix);
+        pineCrownsInst.setMatrixAt(i, _dummy.matrix);
+        if (burned) {
+          pineTrunksInst.setColorAt(i, _charredTrunk);
+          pineCrownsInst.setColorAt(i, _charredCrown);
+        } else {
+          _color.set('#ffffff');
+          pineTrunksInst.setColorAt(i, _color);
+          _color.setHSL(0.32 + t.tint * 0.05, 0.36 + t.tint * 0.14, 0.18 + t.tint * 0.1);
+          pineCrownsInst.setColorAt(i, _color);
+        }
+
+        trees.push({
+          id: treeId,
+          chunkKey: key,
+          x: t.wx,
+          y: t.y,
+          z: t.wz,
+          scale: t.s,
+          kind: 'pine',
+          instanceIndex: i,
+          burned,
+        });
       }
-      trunks.instanceMatrix.needsUpdate = true;
-      crowns.instanceMatrix.needsUpdate = true;
-      if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
-      trunks.computeBoundingSphere();
-      crowns.computeBoundingSphere();
-      group.add(trunks, crowns);
+      pineTrunksInst.instanceMatrix.needsUpdate = true;
+      pineCrownsInst.instanceMatrix.needsUpdate = true;
+      if (pineTrunksInst.instanceColor) pineTrunksInst.instanceColor.needsUpdate = true;
+      if (pineCrownsInst.instanceColor) pineCrownsInst.instanceColor.needsUpdate = true;
+      pineTrunksInst.computeBoundingSphere();
+      pineCrownsInst.computeBoundingSphere();
+      group.add(pineTrunksInst, pineCrownsInst);
     }
 
+    let birchTrunksInst: THREE.InstancedMesh | undefined;
+    let birchCrownsInst: THREE.InstancedMesh | undefined;
     if (birchTransforms.length > 0) {
-      const trunks = new THREE.InstancedMesh(this.foliage.birchTrunkGeo, this.foliage.birchTrunkMat, birchTransforms.length);
-      const crowns = new THREE.InstancedMesh(this.foliage.birchCrownGeo, this.foliage.birchCrownMat, birchTransforms.length);
-      trunks.castShadow = !this.isSoftwareGl;
-      crowns.castShadow = !this.isSoftwareGl;
-      crowns.receiveShadow = true;
+      birchTrunksInst = new THREE.InstancedMesh(this.foliage.birchTrunkGeo, this.foliage.birchTrunkMat, birchTransforms.length);
+      birchCrownsInst = new THREE.InstancedMesh(this.foliage.birchCrownGeo, this.foliage.birchCrownMat, birchTransforms.length);
+      birchTrunksInst.castShadow = !this.isSoftwareGl;
+      birchCrownsInst.castShadow = !this.isSoftwareGl;
+      birchCrownsInst.receiveShadow = true;
 
       for (let i = 0; i < birchTransforms.length; i++) {
         const t = birchTransforms[i];
+        const treeId = `${key}:b:${i}`;
+        const burned = this.burnedTreeIds.has(treeId);
         _dummy.position.set(t.x, t.y, t.z);
         _dummy.rotation.set(0, t.rot, 0);
         _dummy.scale.setScalar(t.s);
         _dummy.updateMatrix();
-        trunks.setMatrixAt(i, _dummy.matrix);
-        crowns.setMatrixAt(i, _dummy.matrix);
-        _color.setHSL(0.2 + t.tint * 0.11, 0.48, 0.3 + t.tint * 0.12);
-        crowns.setColorAt(i, _color);
+        birchTrunksInst.setMatrixAt(i, _dummy.matrix);
+        birchCrownsInst.setMatrixAt(i, _dummy.matrix);
+        if (burned) {
+          birchTrunksInst.setColorAt(i, _charredTrunk);
+          birchCrownsInst.setColorAt(i, _charredCrown);
+        } else {
+          _color.set('#ffffff');
+          birchTrunksInst.setColorAt(i, _color);
+          _color.setHSL(0.2 + t.tint * 0.11, 0.48, 0.3 + t.tint * 0.12);
+          birchCrownsInst.setColorAt(i, _color);
+        }
+
+        trees.push({
+          id: treeId,
+          chunkKey: key,
+          x: t.wx,
+          y: t.y,
+          z: t.wz,
+          scale: t.s,
+          kind: 'birch',
+          instanceIndex: i,
+          burned,
+        });
       }
-      trunks.instanceMatrix.needsUpdate = true;
-      crowns.instanceMatrix.needsUpdate = true;
-      if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
-      trunks.computeBoundingSphere();
-      crowns.computeBoundingSphere();
-      group.add(trunks, crowns);
+      birchTrunksInst.instanceMatrix.needsUpdate = true;
+      birchCrownsInst.instanceMatrix.needsUpdate = true;
+      if (birchTrunksInst.instanceColor) birchTrunksInst.instanceColor.needsUpdate = true;
+      if (birchCrownsInst.instanceColor) birchCrownsInst.instanceColor.needsUpdate = true;
+      birchTrunksInst.computeBoundingSphere();
+      birchCrownsInst.computeBoundingSphere();
+      group.add(birchTrunksInst, birchCrownsInst);
     }
 
     if (boulderTransforms.length > 0) {
@@ -538,7 +793,6 @@ export class ChunkManager {
       group.add(ferns);
     }
 
-    // Procedural Ancient Ridge Survey Beacon
     let beacon: WorldBeacon | undefined;
     const isStarterBeaconChunk = cx === 0 && cz === -1;
     const beaconHash = this.sampler.hash2(cx, cz, 99);
@@ -565,7 +819,72 @@ export class ChunkManager {
       }
     }
 
-    return { key, cx, cz, lastTouched: elapsed, group, terrainGeo, waterGeo, colliders, beacon, village };
+    return {
+      key,
+      cx,
+      cz,
+      lastTouched: elapsed,
+      group,
+      terrainGeo,
+      waterGeo,
+      colliders,
+      trees,
+      pineTrunksInst,
+      pineCrownsInst,
+      birchTrunksInst,
+      birchCrownsInst,
+      beacon,
+      village,
+    };
+  }
+
+  public getLoadedTreesNear(x: number, z: number, radius: number): TreeInstanceRecord[] {
+    const out: TreeInstanceRecord[] = [];
+    const rSq = radius * radius;
+    for (const chunk of this.chunks.values()) {
+      for (let i = 0; i < chunk.trees.length; i++) {
+        const tree = chunk.trees[i];
+        const dx = tree.x - x;
+        const dz = tree.z - z;
+        if (dx * dx + dz * dz <= rSq) {
+          out.push(tree);
+        }
+      }
+    }
+    return out;
+  }
+
+  public markTreeBurned(tree: TreeInstanceRecord): void {
+    if (tree.burned) return;
+    tree.burned = true;
+    this.burnedTreeIds.add(tree.id);
+
+    const chunk = this.chunks.get(tree.chunkKey);
+    if (!chunk) return;
+
+    if (tree.kind === 'pine') {
+      if (chunk.pineTrunksInst && chunk.pineTrunksInst.instanceColor) {
+        chunk.pineTrunksInst.setColorAt(tree.instanceIndex, _charredTrunk);
+        chunk.pineTrunksInst.instanceColor.needsUpdate = true;
+      }
+      if (chunk.pineCrownsInst && chunk.pineCrownsInst.instanceColor) {
+        chunk.pineCrownsInst.setColorAt(tree.instanceIndex, _charredCrown);
+        chunk.pineCrownsInst.instanceColor.needsUpdate = true;
+      }
+    } else {
+      if (chunk.birchTrunksInst && chunk.birchTrunksInst.instanceColor) {
+        chunk.birchTrunksInst.setColorAt(tree.instanceIndex, _charredTrunk);
+        chunk.birchTrunksInst.instanceColor.needsUpdate = true;
+      }
+      if (chunk.birchCrownsInst && chunk.birchCrownsInst.instanceColor) {
+        chunk.birchCrownsInst.setColorAt(tree.instanceIndex, _charredCrown);
+        chunk.birchCrownsInst.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
+  public getTotalBurnedTrees(): number {
+    return this.burnedTreeIds.size;
   }
 
   private populateVillage(
@@ -579,13 +898,11 @@ export class ChunkManager {
     const localCenterX = village.worldX - originX;
     const localCenterZ = village.worldZ - originZ;
 
-    // 1. Central Campfire Gathering Ring
     const fire = createCampfire(this.foliage);
     fire.position.set(localCenterX, village.baseHeight - 0.05, localCenterZ);
     group.add(fire);
     colliders.push({ x: village.worldX, z: village.worldZ, radius: 0.95 });
 
-    // 2. Three Timber Cabins facing inward toward campfire
     const cabinAngles = [0.35, 2.35, 4.4];
     for (let i = 0; i < cabinAngles.length; i++) {
       const a = cabinAngles[i];
@@ -603,7 +920,6 @@ export class ChunkManager {
       colliders.push({ x: wx, z: wz, radius: 3.1 });
     }
 
-    // 3. Lookout Watchtower
     const towerA = -1.25;
     const tx = localCenterX + Math.cos(towerA) * 14.0;
     const tz = localCenterZ + Math.sin(towerA) * 14.0;
@@ -613,7 +929,6 @@ export class ChunkManager {
     group.add(tower);
     colliders.push({ x: originX + tx, z: originZ + tz, radius: 1.6 });
 
-    // 4. Two interactive physics wooden crates near the plaza that roll & collide
     for (let i = 0; i < 2; i++) {
       const px = village.worldX + (i === 0 ? 4.2 : -4.5);
       const pz = village.worldZ + (i === 0 ? -3.4 : 3.8);
@@ -637,7 +952,6 @@ export class ChunkManager {
   public stepPhysicsProps(dt: number, playerPos: THREE.Vector3, playerVel: THREE.Vector3): void {
     for (let i = 0; i < this.dynamicProps.length; i++) {
       const prop = this.dynamicProps[i];
-      // Gravity & water buoyancy
       if (prop.pos.y - prop.radius < WATER_LEVEL) {
         prop.vel.y += 18.0 * dt;
         prop.vel.multiplyScalar(0.95);
@@ -645,7 +959,6 @@ export class ChunkManager {
         prop.vel.y -= 22.0 * dt;
       }
 
-      // Player push impulse
       const dx = prop.pos.x - playerPos.x;
       const dz = prop.pos.z - playerPos.z;
       const dy = prop.pos.y - (playerPos.y + 0.8);
@@ -666,7 +979,6 @@ export class ChunkManager {
 
       prop.pos.addScaledVector(prop.vel, dt);
 
-      // Ground bounce & friction + slope rolling
       const gH = this.sampler.getHeight(prop.pos.x, prop.pos.z);
       if (prop.pos.y - prop.radius <= gH) {
         prop.pos.y = gH + prop.radius;
@@ -685,7 +997,6 @@ export class ChunkManager {
         }
       }
 
-      // Visual tumble rotation proportional to horizontal velocity
       prop.mesh.rotation.z -= prop.vel.x * dt * 1.4;
       prop.mesh.rotation.x += prop.vel.z * dt * 1.4;
     }
@@ -759,7 +1070,6 @@ export class ChunkManager {
     chunk.terrainGeo.dispose();
     if (chunk.waterGeo) chunk.waterGeo.dispose();
 
-    // Remove dynamic physics props belonging to this chunk
     for (let i = this.dynamicProps.length - 1; i >= 0; i--) {
       if (this.dynamicProps[i].chunkKey === chunk.key) {
         this.scene.remove(this.dynamicProps[i].mesh);

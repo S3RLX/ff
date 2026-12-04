@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { attachPbrAndAnimeShader } from './shaders';
 import type { ProceduralTextureSet } from './textures';
 
 export interface SharedFoliageAssets {
@@ -54,25 +55,10 @@ function ensureNonIndexedUniform(geo: THREE.BufferGeometry): THREE.BufferGeometr
   return g;
 }
 
-function attachWindSway(mat: THREE.MeshStandardMaterial, amplitude: number): void {
-  mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uWindTime = { value: 0 };
-    mat.userData.windShader = shader;
-    shader.vertexShader =
-      'uniform float uWindTime;\n' +
-      shader.vertexShader.replace(
-        '#include <begin_vertex>',
-        `
-        #include <begin_vertex>
-        float swayMask = clamp((position.y - 1.2) * 0.18, 0.0, 1.0);
-        transformed.x += sin(uWindTime * 1.6 + position.y * 0.7) * ${amplitude.toFixed(3)} * swayMask;
-        transformed.z += cos(uWindTime * 1.3 + position.x * 0.9) * ${(amplitude * 0.65).toFixed(3)} * swayMask;
-        `,
-      );
-  };
-}
-
-export function createSharedFoliageAssets(textures: ProceduralTextureSet): SharedFoliageAssets {
+export function createSharedFoliageAssets(
+  textures: ProceduralTextureSet,
+  animeUniform: { value: number },
+): SharedFoliageAssets {
   // 1. Composite Pine Trunk
   const trunkMain = new THREE.CylinderGeometry(0.14, 0.34, 4.6, 7, 1);
   trunkMain.translate(0, 2.3, 0);
@@ -183,44 +169,47 @@ export function createSharedFoliageAssets(textures: ProceduralTextureSet): Share
 
   const pineTrunkMat = new THREE.MeshStandardMaterial({
     map: textures.barkAlbedo,
-    bumpMap: textures.barkBump,
-    bumpScale: 0.06,
-    color: '#6b5344',
-    roughness: 0.92,
+    normalMap: textures.barkNormal,
+    normalScale: new THREE.Vector2(1.15, 1.15),
+    color: '#ffffff',
+    roughness: 0.9,
     metalness: 0.0,
   });
+  attachPbrAndAnimeShader(pineTrunkMat, animeUniform);
 
   const pineCrownMat = new THREE.MeshStandardMaterial({
     color: '#ffffff',
-    roughness: 0.64,
+    roughness: 0.62,
     metalness: 0.02,
   });
-  attachWindSway(pineCrownMat, 0.12);
+  attachPbrAndAnimeShader(pineCrownMat, animeUniform, 0.12);
 
   const birchTrunkMat = new THREE.MeshStandardMaterial({
     map: textures.barkAlbedo,
-    bumpMap: textures.barkBump,
-    bumpScale: 0.04,
-    color: '#cbbca8',
-    roughness: 0.85,
+    normalMap: textures.barkNormal,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    color: '#e0d3be',
+    roughness: 0.84,
     metalness: 0.0,
   });
+  attachPbrAndAnimeShader(birchTrunkMat, animeUniform);
 
   const birchCrownMat = new THREE.MeshStandardMaterial({
     color: '#ffffff',
-    roughness: 0.6,
+    roughness: 0.58,
     metalness: 0.02,
   });
-  attachWindSway(birchCrownMat, 0.15);
+  attachPbrAndAnimeShader(birchCrownMat, animeUniform, 0.15);
 
   const boulderMat = new THREE.MeshStandardMaterial({
     map: textures.rockAlbedo,
-    bumpMap: textures.rockBump,
-    bumpScale: 0.08,
-    color: '#959a9c',
-    roughness: 0.88,
+    normalMap: textures.rockNormal,
+    normalScale: new THREE.Vector2(1.1, 1.1),
+    color: '#ffffff',
+    roughness: 0.86,
     metalness: 0.05,
   });
+  attachPbrAndAnimeShader(boulderMat, animeUniform);
 
   const fernMat = new THREE.MeshStandardMaterial({
     color: '#ffffff',
@@ -228,37 +217,42 @@ export function createSharedFoliageAssets(textures: ProceduralTextureSet): Share
     metalness: 0.0,
     side: THREE.DoubleSide,
   });
+  attachPbrAndAnimeShader(fernMat, animeUniform, 0.08);
 
-  // Village shared materials
   const cabinTimberMat = new THREE.MeshStandardMaterial({
     map: textures.barkAlbedo,
-    bumpMap: textures.barkBump,
-    bumpScale: 0.05,
-    color: '#8f6949',
-    roughness: 0.84,
+    normalMap: textures.barkNormal,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    color: '#a37a58',
+    roughness: 0.82,
     metalness: 0.02,
   });
+  attachPbrAndAnimeShader(cabinTimberMat, animeUniform);
 
   const cabinRoofMat = new THREE.MeshStandardMaterial({
     map: textures.rockAlbedo,
+    normalMap: textures.rockNormal,
+    normalScale: new THREE.Vector2(0.8, 0.8),
     color: '#344149',
-    roughness: 0.68,
+    roughness: 0.66,
     metalness: 0.08,
   });
+  attachPbrAndAnimeShader(cabinRoofMat, animeUniform);
 
   const cabinStoneMat = new THREE.MeshStandardMaterial({
     map: textures.rockAlbedo,
-    bumpMap: textures.rockBump,
-    bumpScale: 0.06,
-    color: '#73787d',
-    roughness: 0.9,
+    normalMap: textures.rockNormal,
+    normalScale: new THREE.Vector2(1.0, 1.0),
+    color: '#82878d',
+    roughness: 0.88,
     metalness: 0.02,
   });
+  attachPbrAndAnimeShader(cabinStoneMat, animeUniform);
 
   const cabinWindowMat = new THREE.MeshStandardMaterial({
     color: '#fde68a',
     emissive: '#f59e0b',
-    emissiveIntensity: 1.5,
+    emissiveIntensity: 1.85,
     roughness: 0.25,
     metalness: 0.1,
   });
@@ -269,6 +263,9 @@ export function createSharedFoliageAssets(textures: ProceduralTextureSet): Share
     }
     if (birchCrownMat.userData.windShader) {
       birchCrownMat.userData.windShader.uniforms.uWindTime.value = elapsed;
+    }
+    if (fernMat.userData.windShader) {
+      fernMat.userData.windShader.uniforms.uWindTime.value = elapsed;
     }
   };
 
@@ -322,21 +319,18 @@ export function createAlpineCabin(
 ): THREE.Group {
   const cabin = new THREE.Group();
 
-  // 1. Stone foundation plinth
   const base = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.6, 4.4), assets.cabinStoneMat);
   base.position.y = 0.3;
   base.castShadow = !isSoftwareGl;
   base.receiveShadow = true;
   cabin.add(base);
 
-  // 2. Timber cabin walls
   const walls = new THREE.Mesh(new THREE.BoxGeometry(4.8, 2.7, 4.0), assets.cabinTimberMat);
   walls.position.y = 1.95;
   walls.castShadow = !isSoftwareGl;
   walls.receiveShadow = true;
   cabin.add(walls);
 
-  // 3. Pitched A-Frame roof (4-sided prism rotated 45 deg or two sloped eaves)
   const roof = new THREE.Mesh(new THREE.ConeGeometry(4.1, 2.25, 4), assets.cabinRoofMat);
   roof.rotation.y = Math.PI / 4;
   roof.scale.set(1.06, 1.0, 0.94);
@@ -345,13 +339,11 @@ export function createAlpineCabin(
   roof.receiveShadow = true;
   cabin.add(roof);
 
-  // 4. Stone Chimney
   const chimney = new THREE.Mesh(new THREE.BoxGeometry(0.68, 2.4, 0.68), assets.cabinStoneMat);
   chimney.position.set(1.35, 4.2, -0.75);
   chimney.castShadow = !isSoftwareGl;
   cabin.add(chimney);
 
-  // 5. Timber Front Porch Deck & Door
   const porch = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.28, 1.2), assets.cabinTimberMat);
   porch.position.set(0, 0.32, 2.55);
   porch.receiveShadow = true;
@@ -361,7 +353,6 @@ export function createAlpineCabin(
   door.position.set(0, 1.48, 2.02);
   cabin.add(door);
 
-  // 6. Warm Glowing Windows (front + sides)
   const winGeo = new THREE.BoxGeometry(0.76, 0.76, 0.12);
   const win1 = new THREE.Mesh(winGeo, assets.cabinWindowMat);
   win1.position.set(-1.35, 2.0, 2.01);
@@ -373,7 +364,6 @@ export function createAlpineCabin(
   winSideR.position.set(2.41, 2.0, 0);
   cabin.add(win1, win2, winSideL, winSideR);
 
-  // 7. Contact Shadow Plane
   const shadow = new THREE.Mesh(
     new THREE.PlaneGeometry(7.2, 6.4),
     new THREE.MeshBasicMaterial({
@@ -392,7 +382,7 @@ export function createAlpineCabin(
 }
 
 /**
- * Composite 5-part Alpine Village Watchtower (grounded at y=0)
+ * Composite Alpine Village Watchtower (grounded at y=0)
  */
 export function createWatchtower(
   assets: SharedFoliageAssets,
@@ -418,13 +408,6 @@ export function createWatchtower(
   deck.castShadow = !isSoftwareGl;
   deck.receiveShadow = true;
   tower.add(deck);
-
-  const rail = new THREE.Mesh(new THREE.BoxGeometry(2.85, 0.75, 2.85), assets.cabinStoneMat);
-  rail.position.y = 4.0;
-  rail.scale.set(1, 1, 1);
-  // Make rail hollow-looking via frame bars instead of solid block
-  rail.visible = false;
-  tower.add(rail);
 
   const roof = new THREE.Mesh(new THREE.ConeGeometry(2.5, 1.45, 4), assets.cabinRoofMat);
   roof.rotation.y = Math.PI / 4;
@@ -489,8 +472,8 @@ export function createSurveyBeaconModel(
 
   const stoneMat = new THREE.MeshStandardMaterial({
     map: textures.rockAlbedo,
-    bumpMap: textures.rockBump,
-    bumpScale: 0.05,
+    normalMap: textures.rockNormal,
+    normalScale: new THREE.Vector2(0.95, 0.95),
     color: '#7f8488',
     roughness: 0.88,
     metalness: 0.04,
@@ -533,7 +516,7 @@ export function createSurveyBeaconModel(
   const crystalMat = new THREE.MeshStandardMaterial({
     color: '#4fc3f7',
     emissive: '#0ea5e9',
-    emissiveIntensity: 1.4,
+    emissiveIntensity: 1.6,
     roughness: 0.15,
     metalness: 0.15,
   });

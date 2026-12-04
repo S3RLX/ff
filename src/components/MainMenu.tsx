@@ -1,20 +1,34 @@
 import type { ChangeEvent } from 'react';
-import { Compass, Play, Settings, Sun, Upload, Users } from 'lucide-react';
+import {
+  CloudRain,
+  Compass,
+  FolderPlus,
+  Play,
+  Settings,
+  Sparkles,
+  Sun,
+  Upload,
+  Users,
+} from 'lucide-react';
 import { BUILTIN_SKINS } from '../game/minecraftSkin';
-import type { BuiltinSkinId, GameSettings } from '../game/types';
+import type { BuiltinSkinId, GameSettings, WeatherPreset } from '../game/types';
 
 interface MainMenuProps {
   settings: GameSettings;
   onStart: () => void;
+  onOpenCreateWorld: () => void;
   onOpenSettings: () => void;
   onCycleTime: () => void;
   onUpdateSettings: (next: GameSettings) => void;
   onPlayClick: () => void;
 }
 
+const QUICK_WEATHERS: WeatherPreset[] = ['auto', 'clear', 'rain', 'storm', 'snow'];
+
 export function MainMenu({
   settings,
   onStart,
+  onOpenCreateWorld,
   onOpenSettings,
   onCycleTime,
   onUpdateSettings,
@@ -33,28 +47,61 @@ export function MainMenu({
     reader.readAsDataURL(file);
   };
 
+  const cycleWeather = () => {
+    onPlayClick();
+    const idx = QUICK_WEATHERS.indexOf(settings.weatherPreset);
+    const next = QUICK_WEATHERS[(idx + 1) % QUICK_WEATHERS.length];
+    onUpdateSettings({ ...settings, weatherPreset: next });
+  };
+
   return (
-    <div className="fixed inset-0 z-30 flex flex-col justify-between bg-gradient-to-r from-[#070d0b]/84 via-[#070d0b]/42 to-transparent p-6 sm:p-12">
-      {/* Top Minimal Brand Line */}
+    <div className="fixed inset-0 z-30 flex flex-col justify-between bg-gradient-to-r from-[#070d0b]/86 via-[#070d0b]/45 to-transparent p-6 sm:p-10">
+      {/* Top Advanced Status & Atmosphere Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 text-xs font-medium tracking-wide text-[#c5d6cc]">
           <Compass className="h-4 w-4 text-[#e2a03f]" />
-          <span>Procedural Alpine Expedition</span>
+          <span className="text-white">{settings.worldName}</span>
           <span className="text-white/25" aria-hidden="true">·</span>
           <span className="font-mono-tabular text-[#9cb0a5]">Seed {settings.worldSeed}</span>
+          <span className="hidden text-white/25 sm:inline" aria-hidden="true">·</span>
+          <span className="hidden capitalize text-[#9cb0a5] sm:inline">{settings.terrainPreset}</span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              onPlayClick();
+              onUpdateSettings({
+                ...settings,
+                renderStyle: settings.renderStyle === 'realistic' ? 'anime' : 'realistic',
+              });
+            }}
+            className="flex items-center gap-2 rounded-lg border border-white/12 bg-[#0b1210]/86 px-3 py-2 text-xs font-medium text-[#e6ede9] transition-colors hover:bg-[#14201b] hover:text-white"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-[#e2a03f]" />
+            <span>{settings.renderStyle === 'anime' ? 'Anime Cel' : 'Realistic PBR'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={cycleWeather}
+            className="flex items-center gap-2 rounded-lg border border-white/12 bg-[#0b1210]/86 px-3 py-2 text-xs font-medium capitalize text-[#e6ede9] transition-colors hover:bg-[#14201b] hover:text-white"
+          >
+            <CloudRain className="h-3.5 w-3.5 text-[#38bdf8]" />
+            <span>{settings.weatherPreset} Weather</span>
+          </button>
+
           <button
             type="button"
             onClick={() => {
               onPlayClick();
               onCycleTime();
             }}
-            className="flex items-center gap-2 rounded-lg border border-white/12 bg-[#0b1210]/84 px-3.5 py-2 text-xs font-medium text-[#e6ede9] transition-colors hover:bg-[#14201b] hover:text-white"
+            className="flex items-center gap-2 rounded-lg border border-white/12 bg-[#0b1210]/86 px-3 py-2 text-xs font-medium capitalize text-[#e6ede9] transition-colors hover:bg-[#14201b] hover:text-white"
           >
             <Sun className="h-3.5 w-3.5 text-[#e2a03f]" />
-            <span className="capitalize">{settings.timePreset} Sky</span>
+            <span>{settings.timePreset} Sky</span>
           </button>
 
           <button
@@ -66,10 +113,10 @@ export function MainMenu({
                 multiplayerEnabled: !settings.multiplayerEnabled,
               });
             }}
-            className={`flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors ${
+            className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
               settings.multiplayerEnabled
-                ? 'border-[#34d399]/40 bg-[#0b1210]/84 text-[#a7f3d0]'
-                : 'border-white/12 bg-[#0b1210]/84 text-[#9cb0a5]'
+                ? 'border-[#34d399]/40 bg-[#0b1210]/86 text-[#a7f3d0]'
+                : 'border-white/12 bg-[#0b1210]/86 text-[#9cb0a5]'
             }`}
           >
             <Users className="h-3.5 w-3.5" />
@@ -78,7 +125,7 @@ export function MainMenu({
         </div>
       </div>
 
-      {/* Main Title Lockup & CTA */}
+      {/* Main Title Lockup & Explorer Card */}
       <div className="my-auto max-w-xl">
         <div className="mb-3 flex items-center gap-3">
           <svg
@@ -103,7 +150,7 @@ export function MainMenu({
             <circle cx="31" cy="6.5" r="2.5" fill="#34d399" />
           </svg>
           <span className="text-xs font-medium tracking-wider text-[#d4a359]">
-            Alpine Frontier
+            PBR &amp; Anime Frontier
           </span>
         </div>
 
@@ -112,12 +159,12 @@ export function MainMenu({
         </h1>
 
         <p className="mt-3 max-w-md text-sm leading-relaxed text-[#c9d6cf]">
-          Explore infinite procedural valleys, flowing mountain rivers, timber villages, and aurora
-          skies. Customize your Minecraft-style explorer skin and roam solo or with friends.
+          Procedural alpine wilderness with normal-mapped PBR shaders, volumetric god rays, dynamic
+          storms with lightning wildfires, Foot IK locomotion, and multiplayer.
         </p>
 
-        {/* Quick Explorer Name & Skin Selector */}
-        <div className="mt-6 rounded-xl border border-white/12 bg-[#0b1210]/82 p-4">
+        {/* Explorer Identity & Skin Selection */}
+        <div className="mt-5 rounded-xl border border-white/12 bg-[#0b1210]/86 p-4">
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label htmlFor="menu-name" className="mb-1 block text-[11px] font-medium text-[#9cb0a5]">
@@ -151,7 +198,6 @@ export function MainMenu({
             </div>
           </div>
 
-          {/* Skin Swatches + Upload PNG */}
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
             {BUILTIN_SKINS.map((s) => {
               const active = !settings.customSkinDataUrl && settings.skinId === s.id;
@@ -196,17 +242,29 @@ export function MainMenu({
         </div>
 
         {/* Primary & Secondary Menu Actions */}
-        <div className="mt-6 flex flex-wrap items-center gap-3">
+        <div className="mt-5 flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={() => {
               onPlayClick();
               onStart();
             }}
-            className="flex h-12 items-center gap-2.5 rounded-lg bg-[#e2a03f] px-7 text-sm font-semibold text-[#0b1210] transition-transform duration-150 hover:bg-[#ebb158] active:scale-[0.98]"
+            className="flex h-12 items-center gap-2.5 rounded-lg bg-[#e2a03f] px-6 text-sm font-semibold text-[#0b1210] transition-transform duration-150 hover:bg-[#ebb158] active:scale-[0.98]"
           >
             <Play className="h-4 w-4 fill-current" />
-            <span>Explore World</span>
+            <span>Play World</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onPlayClick();
+              onOpenCreateWorld();
+            }}
+            className="flex h-12 items-center gap-2 rounded-lg border border-[#e2a03f]/40 bg-[#0d1512]/90 px-5 text-sm font-medium text-[#f6c87a] transition-colors hover:bg-[#182621]"
+          >
+            <FolderPlus className="h-4 w-4 text-[#e2a03f]" />
+            <span>Create / Select World</span>
           </button>
 
           <button
@@ -215,7 +273,7 @@ export function MainMenu({
               onPlayClick();
               onOpenSettings();
             }}
-            className="flex h-12 items-center gap-2 rounded-lg border border-white/15 bg-[#0d1512]/88 px-5 text-sm font-medium text-white transition-colors hover:bg-[#172520]"
+            className="flex h-12 items-center gap-2 rounded-lg border border-white/15 bg-[#0d1512]/90 px-5 text-sm font-medium text-white transition-colors hover:bg-[#172520]"
           >
             <Settings className="h-4 w-4 text-[#c5d6cc]" />
             <span>Settings</span>
@@ -223,25 +281,23 @@ export function MainMenu({
         </div>
       </div>
 
-      {/* Single Flat Control Hint Line */}
+      {/* Bottom Controls Hint Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/10 pt-4 text-xs text-[#a5b8ae]">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
           <span>WASD Move</span>
-          <span className="text-white/25" aria-hidden="true">·</span>
-          <span>Mouse Look</span>
           <span className="text-white/25" aria-hidden="true">·</span>
           <span>Shift Sprint</span>
           <span className="text-white/25" aria-hidden="true">·</span>
           <span>Space Jump / Swim</span>
           <span className="text-white/25" aria-hidden="true">·</span>
-          <span>F Flashlight</span>
+          <span>F Torch</span>
           <span className="text-white/25" aria-hidden="true">·</span>
           <span>V 1st/3rd Person</span>
           <span className="text-white/25" aria-hidden="true">·</span>
-          <span>E Beacon</span>
+          <span>F3 Debug</span>
         </div>
         <span className="font-mono-tabular text-[11px] text-[#80948a]">
-          Auto-Chunk {settings.chunkRadius * 2 + 1}×{settings.chunkRadius * 2 + 1} · Press Enter to Start
+          Auto-Chunk {settings.chunkRadius * 2 + 1}×{settings.chunkRadius * 2 + 1} · Enter to Launch
         </span>
       </div>
     </div>

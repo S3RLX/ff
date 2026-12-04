@@ -1,9 +1,10 @@
 import * as THREE from 'three';
-import type { CloudQuality } from './types';
+import type { CloudQuality, ShadowQuality } from './types';
 
 export interface AtmosphereState {
   sunDirection: THREE.Vector3;
   sunElevation: number;
+  sunColor: THREE.Color;
   horizonColor: THREE.Color;
   auroraGlow: number;
 }
@@ -24,6 +25,9 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uSunColor;
   uniform float uSunElevation;
   uniform float uAuroraStrength;
+  uniform float uStormFactor;
+  uniform float uLightningFlash;
+  uniform float uAnimeMode;
   uniform float uTime;
 
   varying vec3 vWorldDir;
@@ -65,23 +69,19 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
     vec3 dir = normalize(vWorldDir);
     float y = clamp(dir.y, -0.2, 1.0);
 
-    // Rayleigh-like vertical sky gradient
-    float horizonFactor = pow(1.0 - clamp(y, 0.0, 1.0), 2.35);
+    float horizonFactor = pow(1.0 - clamp(y, 0.0, 1.0), uAnimeMode > 0.5 ? 1.85 : 2.35);
     vec3 sky = mix(uZenithColor, uHorizonColor, horizonFactor);
 
-    // Warm/cool azimuthal scattering around the sun
     float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
     float mieGlow = pow(sunDot, 7.0) * 0.44 + pow(sunDot, 48.0) * 0.55;
     float twilightBoost = smoothstep(-0.18, 0.28, uSunElevation) * (1.0 - smoothstep(0.28, 0.72, uSunElevation) * 0.55);
-    sky += uSunColor * mieGlow * twilightBoost * (0.45 + 0.55 * horizonFactor);
+    sky += uSunColor * mieGlow * twilightBoost * (0.45 + 0.55 * horizonFactor) * (1.0 - uStormFactor * 0.75);
 
-    // Crisp sun disc
     float sunDisc = smoothstep(0.99935, 0.99985, sunDot);
-    float sunVisible = smoothstep(-0.04, 0.04, uSunElevation) * smoothstep(-0.02, 0.06, dir.y);
+    float sunVisible = smoothstep(-0.04, 0.04, uSunElevation) * smoothstep(-0.02, 0.06, dir.y) * (1.0 - uStormFactor * 0.9);
     sky += uSunColor * sunDisc * 3.8 * sunVisible;
 
-    // Night starfield + Milky Way shimmer
-    float nightAmount = smoothstep(0.16, -0.10, uSunElevation);
+    float nightAmount = smoothstep(0.16, -0.10, uSunElevation) * (1.0 - uStormFactor * 0.85);
     if (nightAmount > 0.01 && dir.y > 0.02) {
       vec3 starGrid = floor(dir * 270.0);
       float h = hash31(starGrid);
@@ -94,33 +94,30 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
       }
     }
 
-    // Aurora Borealis Shimmering Curtains (visible at dusk, night, dawn, and faintly on twilight ridges)
-    float auroraVis = uAuroraStrength * smoothstep(0.28, -0.06, uSunElevation) * smoothstep(0.04, 0.24, dir.y);
+    float auroraVis = uAuroraStrength * smoothstep(0.28, -0.06, uSunElevation) * smoothstep(0.04, 0.24, dir.y) * (1.0 - uStormFactor * 0.7);
     if (auroraVis > 0.01) {
       vec2 skyUv = dir.xz / (dir.y + 0.28);
       float t = uTime * 0.14;
-
       float wave1 = fbm2(skyUv * 1.35 + vec2(t, -t * 0.5));
       float wave2 = fbm2(skyUv * 2.6 - vec2(t * 0.7, t * 0.4) + wave1 * 1.4);
-
-      // Curtain ribbons aligned with sweeping northern arcs
       float ribbon1 = exp(-abs(sin(skyUv.x * 1.7 + wave1 * 3.6 + t * 0.9)) * 7.5);
       float ribbon2 = exp(-abs(cos(skyUv.y * 1.4 - wave2 * 3.1 - t * 0.6)) * 8.5);
       float streaks = 0.65 + 0.35 * vnoise(vec2(skyUv.x * 18.0 + wave1 * 6.0, t * 2.2));
-
       float curtain = (ribbon1 * 0.8 + ribbon2 * 0.65) * streaks * smoothstep(0.95, 0.18, dir.y);
 
       vec3 emerald = vec3(0.14, 0.96, 0.66);
       vec3 cyan = vec3(0.22, 0.78, 0.98);
       vec3 violet = vec3(0.66, 0.34, 0.96);
-
       vec3 auroraCol = mix(emerald, cyan, clamp(wave2 * 1.3, 0.0, 1.0));
       auroraCol = mix(auroraCol, violet, smoothstep(0.32, 0.75, dir.y) * 0.68);
-
       sky += auroraCol * curtain * auroraVis * 1.35;
     }
 
-    // Smoothly clamp below horizon to fog horizon color
+    // Lightning illumination flash across storm clouds
+    if (uLightningFlash > 0.01) {
+      sky += vec3(0.78, 0.88, 1.0) * uLightningFlash * (0.45 + 0.55 * smoothstep(0.0, 0.6, dir.y));
+    }
+
     float belowHorizon = smoothstep(0.0, -0.08, dir.y);
     sky = mix(sky, uHorizonColor, belowHorizon);
 
@@ -147,6 +144,7 @@ const CLOUD_FRAGMENT_SHADER = /* glsl */ `
   uniform float uCoverage;
   uniform float uSunElevation;
   uniform float uAuroraGlow;
+  uniform float uLightningFlash;
   uniform float uSteps;
 
   varying vec3 vRayDir;
@@ -234,7 +232,7 @@ const CLOUD_FRAGMENT_SHADER = /* glsl */ `
     float dayFactor = smoothstep(-0.08, 0.22, uSunElevation);
     vec3 directSun = uSunColor * (1.15 + 1.1 * phase) * dayFactor;
     vec3 auroraTint = vec3(0.16, 0.72, 0.56) * uAuroraGlow * 0.32;
-    vec3 ambientCloud = mix(uSkyAmbient * 0.55, uHorizonColor * 0.85, 0.35) + auroraTint;
+    vec3 ambientCloud = mix(uSkyAmbient * 0.55, uHorizonColor * 0.85, 0.35) + auroraTint + vec3(0.75, 0.85, 1.0) * uLightningFlash;
 
     for (int i = 0; i < 24; i++) {
       if (i >= steps || transmittance < 0.03) break;
@@ -285,16 +283,18 @@ export class SkyAndCloudsSystem {
   private zenithColor = new THREE.Color('#2c649e');
   private sunColor = new THREE.Color('#fff2d6');
   private skyAmbientColor = new THREE.Color('#7da5c9');
+  private stormFogColor = new THREE.Color('#384654');
 
   private auroraEnabled = true;
   private auroraIntensity = 1.35;
+  private baseCoverage = 0.48;
+  private animeMode = false;
   private readonly shadowBounds = 68;
   private readonly isSoftwareGl: boolean;
 
   constructor(scene: THREE.Scene, isSoftwareGl: boolean) {
     this.isSoftwareGl = isSoftwareGl;
 
-    // Atmospheric Sky Dome with Aurora Borealis
     const skyGeo = new THREE.SphereGeometry(1850, 36, 24);
     this.skyMat = new THREE.ShaderMaterial({
       uniforms: {
@@ -304,6 +304,9 @@ export class SkyAndCloudsSystem {
         uSunColor: { value: this.sunColor.clone() },
         uSunElevation: { value: 0.35 },
         uAuroraStrength: { value: 1.35 },
+        uStormFactor: { value: 0 },
+        uLightningFlash: { value: 0 },
+        uAnimeMode: { value: 0 },
         uTime: { value: 0 },
       },
       vertexShader: SKY_VERTEX_SHADER,
@@ -317,7 +320,6 @@ export class SkyAndCloudsSystem {
     this.skyMesh.renderOrder = -3;
     scene.add(this.skyMesh);
 
-    // Volumetric Cloud Layer
     const cloudGeo = new THREE.SphereGeometry(1480, 32, 16);
     this.cloudMat = new THREE.ShaderMaterial({
       uniforms: {
@@ -330,6 +332,7 @@ export class SkyAndCloudsSystem {
         uCoverage: { value: 0.48 },
         uSunElevation: { value: 0.35 },
         uAuroraGlow: { value: 0.5 },
+        uLightningFlash: { value: 0 },
         uSteps: { value: isSoftwareGl ? 10 : 18 },
       },
       vertexShader: CLOUD_VERTEX_SHADER,
@@ -344,7 +347,6 @@ export class SkyAndCloudsSystem {
     this.cloudMesh.renderOrder = -2;
     scene.add(this.cloudMesh);
 
-    // Distant Panoramic Alpine Horizon Mountain Range Ring (gives dramatic vistas beyond chunk radius)
     const ridgeGeo = this.createDistantHorizonRingGeo();
     this.horizonRidgeMat = new THREE.MeshStandardMaterial({
       color: '#465763',
@@ -357,7 +359,6 @@ export class SkyAndCloudsSystem {
     this.horizonRidgeMesh.frustumCulled = false;
     scene.add(this.horizonRidgeMesh);
 
-    // Primary Sun Directional Light
     this.sunLight = new THREE.DirectionalLight('#fff2d6', 2.4);
     this.sunLight.castShadow = !isSoftwareGl;
     this.sunLight.shadow.mapSize.set(2048, 2048);
@@ -372,12 +373,10 @@ export class SkyAndCloudsSystem {
     scene.add(this.sunLight);
     scene.add(this.sunLight.target);
 
-    // Cool Rim / Moonlight
     this.moonLight = new THREE.DirectionalLight('#7ea6db', 0.45);
     this.moonLight.castShadow = false;
     scene.add(this.moonLight);
 
-    // Warm/cool contrast hemisphere fill
     this.hemiLight = new THREE.HemisphereLight('#8cb8de', '#2d3b27', 0.85);
     scene.add(this.hemiLight);
 
@@ -427,6 +426,7 @@ export class SkyAndCloudsSystem {
   }
 
   public setCloudSettings(quality: CloudQuality, coverage: number): void {
+    this.baseCoverage = coverage;
     if (quality === 'off') {
       this.cloudMesh.visible = false;
     } else {
@@ -448,9 +448,24 @@ export class SkyAndCloudsSystem {
     this.auroraIntensity = intensity;
   }
 
-  public setShadowsEnabled(enabled: boolean): void {
-    this.sunLight.castShadow = !this.isSoftwareGl && enabled;
+  public setAnimeMode(enabled: boolean): void {
+    this.animeMode = enabled;
+    this.skyMat.uniforms.uAnimeMode.value = enabled ? 1.0 : 0.0;
   }
+
+  public setShadowSettings(enabled: boolean, quality: ShadowQuality): void {
+    this.sunLight.castShadow = !this.isSoftwareGl && enabled;
+    const size = quality === 'low' ? 1024 : quality === 'medium' ? 1536 : 2048;
+    if (this.sunLight.shadow.mapSize.x !== size) {
+      this.sunLight.shadow.mapSize.set(size, size);
+      this.sunLight.shadow.map?.dispose();
+      this.sunLight.shadow.map = null;
+    }
+  }
+
+  private smoothedBiomeFog = new THREE.Color('#cce0d4');
+  private smoothedBiomeTint = new THREE.Color('#f5efe0');
+  private smoothedBiomeDensity = 1.0;
 
   public update(
     elapsed: number,
@@ -458,6 +473,14 @@ export class SkyAndCloudsSystem {
     fogMultiplier: number,
     playerPos: THREE.Vector3,
     cameraPos: THREE.Vector3,
+    weatherStormFactor = 0,
+    lightningFlash = 0,
+    biomeFogHex = '#cce0d4',
+    biomeFogBlend = 0.14,
+    biomeDensityMult = 1.0,
+    biomeAmbientHex = '#f5efe0',
+    underwaterMix = 0,
+    dt = 0.016,
   ): AtmosphereState {
     const angle = (timeNormalized - 0.25) * Math.PI * 2.0;
     const elev = Math.sin(angle);
@@ -467,8 +490,14 @@ export class SkyAndCloudsSystem {
 
     if (elev > 0.22) {
       const noonT = Math.min(1, (elev - 0.22) / 0.65);
-      this.zenithColor.set('#3b79b8').lerp(new THREE.Color('#1d5696'), noonT);
-      this.horizonColor.set('#d9ccb8').lerp(new THREE.Color('#bad6eb'), noonT);
+      this.zenithColor.set(this.animeMode ? '#2f7be0' : '#3b79b8').lerp(
+        new THREE.Color(this.animeMode ? '#1464d6' : '#1d5696'),
+        noonT,
+      );
+      this.horizonColor.set(this.animeMode ? '#cae9ff' : '#d9ccb8').lerp(
+        new THREE.Color(this.animeMode ? '#a8e0ff' : '#bad6eb'),
+        noonT,
+      );
       this.sunColor.set('#ffd49e').lerp(new THREE.Color('#fff7e6'), noonT);
       this.skyAmbientColor.set('#8db4d6').lerp(new THREE.Color('#9ec4e8'), noonT);
       this.sunLight.intensity = 2.0 + noonT * 0.9;
@@ -476,8 +505,10 @@ export class SkyAndCloudsSystem {
       this.moonLight.intensity = 0.08;
     } else if (elev > -0.06) {
       const t = (elev + 0.06) / 0.28;
-      this.zenithColor.set('#111c2c').lerp(new THREE.Color('#3b79b8'), t);
-      this.horizonColor.set('#4c3d54').lerp(new THREE.Color('#ebb181'), Math.sin(t * Math.PI * 0.72));
+      this.zenithColor.set('#111c2c').lerp(new THREE.Color(this.animeMode ? '#2f7be0' : '#3b79b8'), t);
+      this.horizonColor
+        .set('#4c3d54')
+        .lerp(new THREE.Color(this.animeMode ? '#ff9d76' : '#ebb181'), Math.sin(t * Math.PI * 0.72));
       if (t > 0.55) {
         this.horizonColor.lerp(new THREE.Color('#d9ccb8'), (t - 0.55) / 0.45);
       }
@@ -497,6 +528,27 @@ export class SkyAndCloudsSystem {
       this.moonLight.intensity = 0.68;
     }
 
+    // Smoothly transition Biome Atmosphere tint & mist density
+    const bioLerp = 1 - Math.exp(-1.8 * Math.max(0.001, dt));
+    this.smoothedBiomeFog.lerp(new THREE.Color(biomeFogHex), bioLerp);
+    this.smoothedBiomeTint.lerp(new THREE.Color(biomeAmbientHex), bioLerp);
+    this.smoothedBiomeDensity = THREE.MathUtils.lerp(this.smoothedBiomeDensity, biomeDensityMult, bioLerp);
+
+    this.horizonColor.lerp(this.smoothedBiomeFog, biomeFogBlend * 0.65);
+    this.skyAmbientColor.lerp(this.smoothedBiomeTint, 0.22);
+
+    // Storm & precipitation sky darkening + lightning flash response
+    if (weatherStormFactor > 0.01) {
+      this.zenithColor.lerp(this.stormFogColor, weatherStormFactor * 0.62);
+      this.horizonColor.lerp(this.stormFogColor, weatherStormFactor * 0.52);
+      this.sunLight.intensity *= 1.0 - weatherStormFactor * 0.58;
+      this.hemiLight.intensity *= 1.0 - weatherStormFactor * 0.25;
+    }
+    if (lightningFlash > 0.01) {
+      this.sunLight.intensity += lightningFlash * 3.8;
+      this.hemiLight.intensity += lightningFlash * 1.1;
+    }
+
     const auroraStrength = this.auroraEnabled ? this.auroraIntensity : 0;
     const auroraGlow = auroraStrength * Math.max(0, Math.min(1, (0.22 - elev) / 0.34));
 
@@ -510,6 +562,8 @@ export class SkyAndCloudsSystem {
     this.skyMat.uniforms.uSunColor.value.copy(this.sunColor);
     this.skyMat.uniforms.uSunElevation.value = elev;
     this.skyMat.uniforms.uAuroraStrength.value = auroraStrength;
+    this.skyMat.uniforms.uStormFactor.value = weatherStormFactor;
+    this.skyMat.uniforms.uLightningFlash.value = lightningFlash;
     this.skyMat.uniforms.uTime.value = elapsed;
 
     this.cloudMat.uniforms.uSunDir.value.copy(this.sunDir);
@@ -518,8 +572,10 @@ export class SkyAndCloudsSystem {
     this.cloudMat.uniforms.uHorizonColor.value.copy(this.horizonColor);
     this.cloudMat.uniforms.uCameraPos.value.copy(cameraPos);
     this.cloudMat.uniforms.uTime.value = elapsed;
+    this.cloudMat.uniforms.uCoverage.value = Math.min(0.92, this.baseCoverage + weatherStormFactor * 0.36);
     this.cloudMat.uniforms.uSunElevation.value = elev;
     this.cloudMat.uniforms.uAuroraGlow.value = auroraGlow;
+    this.cloudMat.uniforms.uLightningFlash.value = lightningFlash;
 
     const snap = 2.0;
     const snapX = Math.round(playerPos.x / snap) * snap;
@@ -539,12 +595,23 @@ export class SkyAndCloudsSystem {
     this.hemiLight.color.copy(this.skyAmbientColor);
     this.hemiLight.groundColor.copy(this.horizonColor).multiplyScalar(0.35);
 
-    this.fog.color.copy(this.horizonColor);
-    this.fog.density = 0.0036 * fogMultiplier;
+    // Blend normal biome atmospheric fog -> deep emerald/teal underwater volumetric fog when submerged
+    const baseDensity =
+      0.0036 * fogMultiplier * this.smoothedBiomeDensity * (1.0 + weatherStormFactor * 0.72);
+    if (underwaterMix > 0.01) {
+      const uwDay = Math.max(0.18, THREE.MathUtils.smoothstep(elev, -0.15, 0.35));
+      const uwFog = new THREE.Color('#062938').lerp(new THREE.Color('#0c5468'), uwDay);
+      this.fog.color.copy(this.horizonColor).lerp(uwFog, underwaterMix);
+      this.fog.density = THREE.MathUtils.lerp(baseDensity, 0.042, underwaterMix);
+    } else {
+      this.fog.color.copy(this.horizonColor);
+      this.fog.density = baseDensity;
+    }
 
     return {
       sunDirection: this.sunDir,
       sunElevation: elev,
+      sunColor: this.sunColor,
       horizonColor: this.horizonColor,
       auroraGlow,
     };

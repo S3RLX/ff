@@ -1,3 +1,5 @@
+import type { TerrainPreset } from './types';
+
 export const WATER_LEVEL = -4.5;
 export const CHUNK_SIZE = 64;
 
@@ -8,6 +10,122 @@ export interface BiomeSample {
   forestDensity: number;
   riverFactor: number;
   biomeName: string;
+}
+
+export interface BiomeAtmosphereProfile {
+  label: string;
+  atmosphereTag: string;
+  fogTintHex: string;
+  fogTintBlend: number;
+  fogDensityMult: number;
+  ambientTintHex: string;
+  windMultiplier: number;
+  moteColorHex: string;
+  moteSpeedMult: number;
+  moteSize: number;
+}
+
+export const BIOME_ATMOSPHERES: Record<string, BiomeAtmosphereProfile> = {
+  'Pine Valley': {
+    label: 'Pine Valley',
+    atmosphereTag: 'Sunlit Resin Breeze',
+    fogTintHex: '#cce0d4',
+    fogTintBlend: 0.14,
+    fogDensityMult: 0.96,
+    ambientTintHex: '#f5efe0',
+    windMultiplier: 1.0,
+    moteColorHex: '#fef3c7',
+    moteSpeedMult: 1.0,
+    moteSize: 0.24,
+  },
+  'Emerald Moss Forest': {
+    label: 'Emerald Moss Forest',
+    atmosphereTag: 'Humid Canopy & Fireflies',
+    fogTintHex: '#2f6e5b',
+    fogTintBlend: 0.34,
+    fogDensityMult: 1.28,
+    ambientTintHex: '#9be7c4',
+    windMultiplier: 0.68,
+    moteColorHex: '#6ee7b7',
+    moteSpeedMult: 0.85,
+    moteSize: 0.32,
+  },
+  'Subalpine Timberline': {
+    label: 'Subalpine Timberline',
+    atmosphereTag: 'Crisp Ridge Air',
+    fogTintHex: '#b4cad9',
+    fogTintBlend: 0.22,
+    fogDensityMult: 1.05,
+    ambientTintHex: '#d7e6f5',
+    windMultiplier: 1.32,
+    moteColorHex: '#e2e8f0',
+    moteSpeedMult: 1.35,
+    moteSize: 0.22,
+  },
+  'Granite Ridge': {
+    label: 'Granite Ridge',
+    atmosphereTag: 'High Alpine Gusts',
+    fogTintHex: '#9ab0c4',
+    fogTintBlend: 0.28,
+    fogDensityMult: 0.92,
+    ambientTintHex: '#c8d9eb',
+    windMultiplier: 1.65,
+    moteColorHex: '#cbd5e1',
+    moteSpeedMult: 1.75,
+    moteSize: 0.2,
+  },
+  'Glacial Summit': {
+    label: 'Glacial Summit',
+    atmosphereTag: 'Freezing Frost Crystals',
+    fogTintHex: '#dcebf7',
+    fogTintBlend: 0.42,
+    fogDensityMult: 1.22,
+    ambientTintHex: '#e0f2fe',
+    windMultiplier: 1.95,
+    moteColorHex: '#ffffff',
+    moteSpeedMult: 2.1,
+    moteSize: 0.28,
+  },
+  'Mountain River': {
+    label: 'Mountain River',
+    atmosphereTag: 'Fresh Turquoise Spray',
+    fogTintHex: '#77c2cc',
+    fogTintBlend: 0.26,
+    fogDensityMult: 1.12,
+    ambientTintHex: '#bae6fd',
+    windMultiplier: 1.05,
+    moteColorHex: '#bae6fd',
+    moteSpeedMult: 1.15,
+    moteSize: 0.26,
+  },
+  'Alpine Lake': {
+    label: 'Alpine Lake',
+    atmosphereTag: 'Cool Azure Mist',
+    fogTintHex: '#6ab0c4',
+    fogTintBlend: 0.28,
+    fogDensityMult: 1.15,
+    ambientTintHex: '#a5f3fc',
+    windMultiplier: 0.9,
+    moteColorHex: '#e0f2fe',
+    moteSpeedMult: 0.95,
+    moteSize: 0.25,
+  },
+  'Alpine Village': {
+    label: 'Alpine Village',
+    atmosphereTag: 'Hearth Woodsmoke & Embers',
+    fogTintHex: '#d9bca3',
+    fogTintBlend: 0.2,
+    fogDensityMult: 0.9,
+    ambientTintHex: '#fde68a',
+    windMultiplier: 0.72,
+    moteColorHex: '#fdba74',
+    moteSpeedMult: 0.8,
+    moteSize: 0.28,
+  },
+};
+
+export function getBiomeAtmosphere(biomeName: string): BiomeAtmosphereProfile {
+  return BIOME_ATMOSPHERES[biomeName] ?? BIOME_ATMOSPHERES['Pine Valley'];
 }
 
 export interface VillageSpec {
@@ -34,10 +152,12 @@ const VILLAGE_NAMES = [
 export class TerrainSampler {
   private perm: Uint8Array;
   public readonly seed: number;
+  public readonly preset: TerrainPreset;
   private villageCache = new Map<string, VillageSpec | null>();
 
-  constructor(seed: number) {
+  constructor(seed: number, preset: TerrainPreset = 'alpine') {
     this.seed = seed | 0;
+    this.preset = preset;
     this.perm = new Uint8Array(512);
     const p = new Uint8Array(256);
     for (let i = 0; i < 256; i++) p[i] = i;
@@ -141,9 +261,9 @@ export class TerrainSampler {
     const riverNoise = this.fbm2D((x + warpX) * 0.0017 + 71.2, (z + warpZ) * 0.0017 - 33.8, 3);
     const absR = Math.abs(riverNoise);
 
-    // Channel width ~12-18m
-    if (absR > 0.048) return 0;
-    const t = 1.0 - absR / 0.048;
+    const widthThreshold = this.preset === 'rivers' ? 0.088 : this.preset === 'valley' ? 0.058 : 0.048;
+    if (absR > widthThreshold) return 0;
+    const t = 1.0 - absR / widthThreshold;
     return t * t * (3 - 2 * t);
   }
 
@@ -155,28 +275,35 @@ export class TerrainSampler {
     const wz = z + warpZ;
 
     const rangeMaskRaw = this.fbm2D(wx * 0.0022 + 3.1, wz * 0.0022 + 7.4, 3) * 0.5 + 0.5;
-    const mountainMask = Math.pow(Math.max(0, Math.min(1, (rangeMaskRaw - 0.36) / 0.52)), 1.55);
+    const mountainThreshold = this.preset === 'valley' ? 0.48 : this.preset === 'rivers' ? 0.46 : 0.36;
+    const mountainMask = Math.pow(
+      Math.max(0, Math.min(1, (rangeMaskRaw - mountainThreshold) / 0.52)),
+      1.55,
+    );
 
+    const peakScale = this.preset === 'alpine' ? 78.0 : this.preset === 'valley' ? 38.0 : 44.0;
     const ridge = this.ridged2D(wx * 0.0046, wz * 0.0046, 5);
-    const alpinePeaks = ridge * 78.0 * mountainMask;
+    const alpinePeaks = ridge * peakScale * mountainMask;
 
-    const hills = this.fbm2D(wx * 0.0075 + 21.0, wz * 0.0075 - 13.0, 4) * 14.5;
+    const hillScale = this.preset === 'valley' ? 10.5 : this.preset === 'rivers' ? 9.5 : 14.5;
+    const hills = this.fbm2D(wx * 0.0075 + 21.0, wz * 0.0075 - 13.0, 4) * hillScale;
     const detail = this.fbm2D(x * 0.032, z * 0.032, 3) * 2.1;
 
     const basinNoise = this.fbm2D(x * 0.0045 - 31.0, z * 0.0045 + 17.0, 2);
-    const lakeCarve = basinNoise < -0.27 ? (-0.27 - basinNoise) * 34.0 : 0.0;
+    const lakeThreshold = this.preset === 'rivers' ? -0.14 : -0.27;
+    const lakeCarve = basinNoise < lakeThreshold ? (lakeThreshold - basinNoise) * 34.0 : 0.0;
 
     // Gentle spawn clearing around (0, 0)
     const distOrigin = Math.hypot(x, z);
     const spawnBlend = Math.min(1, Math.max(0, (distOrigin - 20) / 52));
-    const rawH = 3.6 + hills + alpinePeaks + detail - lakeCarve;
+    const baseElevation = this.preset === 'rivers' ? 1.8 : 3.6;
+    const rawH = baseElevation + hills + alpinePeaks + detail - lakeCarve;
     const spawnValleyH = 4.0 + detail * 0.4 + Math.sin(x * 0.04) * 0.55;
     let h = spawnValleyH * (1 - spawnBlend) + rawH * spawnBlend;
 
-    // Carve realistic meandering river valley down to WATER_LEVEL - 1.55
+    // Carve realistic meandering river valley down to WATER_LEVEL - 1.65
     const river = this.getRiverFactor(x, z);
     if (river > 0.001) {
-      // Only carve valleys/foothills up to moderate altitude (rivers cut canyons through foothills!)
       const riverBed = WATER_LEVEL - 1.65;
       const bankSlope = Math.min(1, river * 1.15);
       h = h * (1 - bankSlope) + Math.min(h, riverBed) * bankSlope;
@@ -196,12 +323,10 @@ export class TerrainSampler {
 
     const isStarterVillage = cx === 1 && cz === 0;
     if (!isStarterVillage) {
-      // Keep origin chunk clear and space villages out across a 3x3 macro grid
       if (Math.abs(cx) <= 1 && Math.abs(cz) <= 1) {
         this.villageCache.set(key, null);
         return null;
       }
-      // Deterministic sparse placement (~14% of eligible chunks, one per 2x2 sector)
       const cellRoll = this.hash2(Math.floor(cx / 2), Math.floor(cz / 2), 401);
       const subMatch = (cx & 1) === (Math.floor(cellRoll * 2) & 1) && (cz & 1) === (Math.floor(cellRoll * 4) & 1);
       const spawnRoll = this.hash2(cx, cz, 402);
@@ -214,7 +339,6 @@ export class TerrainSampler {
     const worldX = cx * CHUNK_SIZE + (isStarterVillage ? -6 : (this.hash2(cx, cz, 403) - 0.5) * 16);
     const worldZ = cz * CHUNK_SIZE + (isStarterVillage ? 8 : (this.hash2(cx, cz, 404) - 0.5) * 16);
 
-    // Reject if inside a river or too high/underwater
     const river = this.getRiverFactor(worldX, worldZ);
     const centerH = this.getRawBaseHeight(worldX, worldZ);
     if (river > 0.08 || centerH < WATER_LEVEL + 2.2 || centerH > 19.5) {
@@ -222,7 +346,6 @@ export class TerrainSampler {
       return null;
     }
 
-    // Check surrounding terrain slope roughly
     const hE = this.getRawBaseHeight(worldX + 14, worldZ);
     const hW = this.getRawBaseHeight(worldX - 14, worldZ);
     const hN = this.getRawBaseHeight(worldX, worldZ - 14);
@@ -250,7 +373,6 @@ export class TerrainSampler {
   public getHeight(x: number, z: number): number {
     let h = this.getRawBaseHeight(x, z);
 
-    // Gently flatten terrain pad for nearby auto-generated village
     const cx = Math.floor((x + CHUNK_SIZE * 0.5) / CHUNK_SIZE);
     const cz = Math.floor((z + CHUNK_SIZE * 0.5) / CHUNK_SIZE);
 
@@ -334,6 +456,7 @@ export class TerrainSampler {
       biomeName = 'Emerald Moss Forest';
     }
 
+    const densityBoost = this.preset === 'valley' ? 1.25 : this.preset === 'rivers' ? 0.92 : 1.0;
     const altFactor =
       height < WATER_LEVEL + 0.8 || riverFactor > 0.12
         ? 0
@@ -341,7 +464,10 @@ export class TerrainSampler {
           ? 0
           : 1 - Math.max(0, (height - 20) / 14);
     const slopeFactor = slope > 0.68 ? 0 : 1 - Math.max(0, (slope - 0.35) / 0.35);
-    const forestDensity = Math.max(0, Math.min(1, altFactor * slopeFactor * (0.42 + groveNoise * 0.85)));
+    const forestDensity = Math.max(
+      0,
+      Math.min(1, altFactor * slopeFactor * (0.42 + groveNoise * 0.85) * densityBoost),
+    );
 
     return { height, slope, moisture, forestDensity, riverFactor, biomeName };
   }

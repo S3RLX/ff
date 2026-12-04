@@ -4,32 +4,44 @@ import { AlpineAudioEngine } from './audio';
 import { AlpineBirdFlock } from './birds';
 import { ChunkManager, type WorldBeacon } from './chunkManager';
 import {
+  createFirstPersonRightArmMeshes,
   createMinecraftCharacter,
   type MinecraftCharacterRig,
 } from './minecraftSkin';
 import { createSharedFoliageAssets, type SharedFoliageAssets } from './models';
 import { MultiplayerClient, type RemotePlayerPayload } from './multiplayer';
-import { TerrainSampler, WATER_LEVEL } from './noise';
+import { CHUNK_SIZE, getBiomeAtmosphere, TerrainSampler, WATER_LEVEL } from './noise';
+import { PostProcessPipeline } from './postprocessing';
+import {
+  createAnimeStyleController,
+  createVolumetricConeMaterial,
+  type AnimeStyleController,
+} from './shaders';
 import { SkyAndCloudsSystem } from './skyAndClouds';
 import { createProceduralTextures, type ProceduralTextureSet } from './textures';
 import {
   TIME_PRESET_VALUES,
   type BuiltinSkinId,
+  type CharacterLogEntry,
   type ChatMessageItem,
   type GamePhase,
   type GameSettings,
   type HudSnapshot,
 } from './types';
+import { VillagerManager } from './villagers';
+import { WeatherAndFireSystem } from './weatherAndFire';
 
 export interface EngineCallbacks {
   onHudUpdate: (hud: HudSnapshot) => void;
   onPhaseChange: (phase: GamePhase) => void;
   onBeaconActivated: (litCount: number, targetCount: number, byName?: string) => void;
+  onVillagerTalk?: (speaker: string, role: string, line: string) => void;
   onWebGlStatus: (lost: boolean) => void;
   onMultiplayerStatus: (connected: boolean, selfId: string | null, playerCount: number) => void;
   onChatHistory: (messages: ChatMessageItem[]) => void;
   onChatMessage: (message: ChatMessageItem) => void;
   onSeedSync: (seed: number) => void;
+  onToggleDebugKey?: () => void;
 }
 
 interface RemotePlayerEntity {
@@ -46,23 +58,31 @@ interface RemotePlayerEntity {
 }
 
 const TARGET_BEACONS = 6;
+const MAX_LOGS = 24;
 const _camForward = new THREE.Vector3();
 const _camRight = new THREE.Vector3();
 const _moveDir = new THREE.Vector3();
 const _targetCamPos = new THREE.Vector3();
 const _lookTarget = new THREE.Vector3();
+const _shaftUp = new THREE.Vector3(0, 1, 0);
+const _shaftQuat = new THREE.Quaternion();
+const _flashOrigin = new THREE.Vector3();
+const _flashDesiredTarget = new THREE.Vector3();
+const _flashAimDir = new THREE.Vector3();
+const _moteTargetColor = new THREE.Color('#fef3c7');
 
-function detectSoftwareGl(): boolean {
+function detectRendererInfo(): { isSoftwareGl: boolean; rendererMode: string } {
   try {
     const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) return true;
+    if (!gl) return { isSoftwareGl: true, rendererMode: 'Software Fallback' };
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
     const gpu = String(gl.getParameter(param));
     gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    const isSoftwareGl = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    return { isSoftwareGl, rendererMode: gpu.slice(0, 44) };
   } catch {
-    return true;
+    return { isSoftwareGl: true, rendererMode: 'WebGL2 Renderer' };
   }
 }
 
@@ -73,16 +93,21 @@ export class GameEngine {
   private phase: GamePhase = 'menu';
 
   private isSoftwareGl: boolean;
+  private rendererMode: string;
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private pmremEnvTex: THREE.Texture;
 
+  private animeController: AnimeStyleController;
+  private postProcess: PostProcessPipeline;
   public sampler: TerrainSampler;
   private textures: ProceduralTextureSet;
   private foliage: SharedFoliageAssets;
   private skyAndClouds: SkyAndCloudsSystem;
   private chunkManager: ChunkManager;
+  private weatherAndFire: WeatherAndFireSystem;
+  private villagers: VillagerManager;
   private birds: AlpineBirdFlock;
   private localCharacter: MinecraftCharacterRig;
   private audio: AlpineAudioEngine;
@@ -90,18 +115,30 @@ export class GameEngine {
 
   private remotePlayers = new Map<string, RemotePlayerEntity>();
 
+  // Volumetric sun-shaft cones through canopy
+  private sunShaftGroup: THREE.Group;
+  private sunShaftMat: THREE.ShaderMaterial;
+
   // First-person Minecraft arm + tactical flashlight viewmodel
   private fpHandGroup: THREE.Group;
   private fpFlashlightMesh: THREE.Mesh;
+  private fpLensAnchor: THREE.Object3D;
   private fpFlashlightBeam: THREE.Mesh;
+  private fpFlashlightBeamMat: THREE.ShaderMaterial;
   private flashlight: THREE.SpotLight;
+  private flashlightTargetSmoothed = new THREE.Vector3();
   private flashlightOn = false;
   private batteryPct = 100;
 
-  // Ambient forest pollen/mote particles
+  // Ambient biome-reactive pollen/firefly/snow particles
   private motePoints: THREE.Points;
   private motePositions: Float32Array;
-  private moteCount = 260;
+  private moteCount = 280;
+
+  // Rising underwater bubble particles
+  private bubblePoints: THREE.Points;
+  private bubblePositions: Float32Array;
+  private bubbleCount = 85;
 
   // Pooled burst particles on beacon activation
   private burstPoints: THREE.Points;
@@ -113,6 +150,8 @@ export class GameEngine {
   private playerPos = new THREE.Vector3(0, 6, 0);
   private playerVel = new THREE.Vector3();
   private yaw = Math.PI * 0.15;
+  private prevYaw = Math.PI * 0.15;
+  private yawVel = 0;
   private pitch = -0.06;
   private grounded = false;
   private coyoteTimer = 0;
@@ -123,8 +162,19 @@ export class GameEngine {
   private shakeIntensity = 0;
   private isMovingNow = false;
   private isSprintingNow = false;
+  private distanceTraveledM = 0;
+  private footIkLeft = 0;
+  private footIkRight = 0;
+  private underwaterMix = 0;
+  private underwaterDepth = 0;
 
-  // Time & loop state
+  // Character logging state
+  private characterLogs: CharacterLogEntry[] = [];
+  private logSeq = 0;
+  private lastBiomeName = '';
+  private wasInWater = false;
+
+  // Time & performance metrics
   private clock = new THREE.Clock();
   private elapsed = 0;
   private timeNormalized: number;
@@ -132,6 +182,8 @@ export class GameEngine {
   private disposed = false;
   private hudTimer = 0;
   private netSyncTimer = 0;
+  private smoothedFps = 60;
+  private smoothedFrameMs = 16.6;
   private pointerLocked = false;
   private isDraggingLook = false;
   private lastPointerX = 0;
@@ -146,7 +198,12 @@ export class GameEngine {
     this.callbacks = callbacks;
     this.timeNormalized = TIME_PRESET_VALUES[initialSettings.timePreset];
 
-    this.isSoftwareGl = detectSoftwareGl();
+    const info = detectRendererInfo();
+    this.isSoftwareGl = info.isSoftwareGl;
+    this.rendererMode = info.rendererMode;
+
+    const w = container.clientWidth || window.innerWidth;
+    const h = container.clientHeight || window.innerHeight;
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
@@ -158,7 +215,7 @@ export class GameEngine {
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && initialSettings.shadowsEnabled;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.setSize(w, h);
 
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -171,46 +228,73 @@ export class GameEngine {
     const roomEnv = new RoomEnvironment();
     this.pmremEnvTex = pmremGenerator.fromScene(roomEnv, 0.04).texture;
     this.scene.environment = this.pmremEnvTex;
-    this.scene.environmentIntensity = 0.45;
+    this.scene.environmentIntensity = 0.48;
     roomEnv.dispose();
     pmremGenerator.dispose();
 
-    this.camera = new THREE.PerspectiveCamera(
-      initialSettings.fov,
-      (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight),
-      0.15,
-      2400,
-    );
+    this.camera = new THREE.PerspectiveCamera(initialSettings.fov, w / h, 0.15, 2400);
     this.scene.add(this.camera);
 
-    this.sampler = new TerrainSampler(initialSettings.worldSeed);
+    this.animeController = createAnimeStyleController();
+    this.sampler = new TerrainSampler(initialSettings.worldSeed, initialSettings.terrainPreset);
     this.textures = createProceduralTextures(this.renderer);
-    this.foliage = createSharedFoliageAssets(this.textures);
+    this.foliage = createSharedFoliageAssets(this.textures, this.animeController.uniform);
     this.skyAndClouds = new SkyAndCloudsSystem(this.scene, this.isSoftwareGl);
     this.chunkManager = new ChunkManager(
       this.scene,
       this.sampler,
       this.textures,
       this.foliage,
+      this.animeController.uniform,
+      this.isSoftwareGl,
+    );
+    this.weatherAndFire = new WeatherAndFireSystem(this.scene, this.textures, this.isSoftwareGl);
+    this.villagers = new VillagerManager(
+      this.scene,
+      this.textures.contactShadow,
+      this.animeController.uniform,
       this.isSoftwareGl,
     );
     this.birds = new AlpineBirdFlock(this.scene);
 
-    // Minecraft-style Voxel Local Character
+    // Volumetric Atmospheric Sun Shafts
+    this.sunShaftGroup = new THREE.Group();
+    this.sunShaftMat = createVolumetricConeMaterial('#fff3cf', 0.055);
+    const shaftGeo = new THREE.ConeGeometry(7.5, 58, 14, 1, true);
+    for (let i = 0; i < 4; i++) {
+      const m = new THREE.Mesh(shaftGeo, this.sunShaftMat);
+      m.position.set(Math.cos(i * 1.6) * 20, 22, Math.sin(i * 1.6) * 20);
+      this.sunShaftGroup.add(m);
+    }
+    this.scene.add(this.sunShaftGroup);
+
+    // Post-Processing Pipeline (SSAO + Neo Bloom + God Rays + Optical Lens Flare + Underwater + Anime Grade)
+    this.postProcess = new PostProcessPipeline(
+      this.renderer,
+      this.scene,
+      this.camera,
+      w,
+      h,
+      this.isSoftwareGl,
+    );
+
+    // Minecraft-style Voxel Local Character with Foot IK & Articulated Limbs
     this.localCharacter = createMinecraftCharacter(
       initialSettings.skinId,
       initialSettings.customSkinDataUrl,
       this.textures.contactShadow,
       this.isSoftwareGl,
+      this.animeController.uniform,
     );
     this.localCharacter.group.visible = false;
     this.scene.add(this.localCharacter.group);
 
-    // First-Person Viewmodel Arm + Tactical Flashlight
+    // First-Person Viewmodel Arm (wearing skin's exact Right Arm + Sleeve UV) + Tactical Flashlight
     this.fpHandGroup = new THREE.Group();
-    const fpArmGeo = new THREE.BoxGeometry(0.18, 0.52, 0.18);
-    const fpArmMat = this.localCharacter.material;
-    const fpArm = new THREE.Mesh(fpArmGeo, fpArmMat);
+    const fpArm = createFirstPersonRightArmMeshes(
+      this.localCharacter.material,
+      this.localCharacter.overlayMaterial,
+    );
     fpArm.rotation.set(-0.85, 0.15, 0.18);
     fpArm.position.set(0.38, -0.34, -0.44);
     this.fpHandGroup.add(fpArm);
@@ -223,20 +307,18 @@ export class GameEngine {
     this.fpFlashlightMesh.position.set(0.34, -0.22, -0.62);
     this.fpHandGroup.add(this.fpFlashlightMesh);
 
+    this.fpLensAnchor = new THREE.Object3D();
+    this.fpLensAnchor.position.set(0.34, -0.20, -0.77);
+    this.fpHandGroup.add(this.fpLensAnchor);
+
+    this.fpFlashlightBeamMat = createVolumetricConeMaterial('#fef3c7', 0.12);
     this.fpFlashlightBeam = new THREE.Mesh(
-      new THREE.ConeGeometry(1.4, 8.5, 16, 1, true),
-      new THREE.MeshBasicMaterial({
-        color: '#fef3c7',
-        transparent: true,
-        opacity: 0.065,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-        side: THREE.DoubleSide,
-      }),
+      new THREE.ConeGeometry(1.45, 9.2, 16, 1, true),
+      this.fpFlashlightBeamMat,
     );
-    this.fpFlashlightBeam.geometry.translate(0, -4.25, 0);
+    this.fpFlashlightBeam.geometry.translate(0, -4.6, 0);
     this.fpFlashlightBeam.geometry.rotateX(Math.PI / 2);
-    this.fpFlashlightBeam.position.set(0.34, -0.22, -0.76);
+    this.fpFlashlightBeam.position.set(0.34, -0.20, -0.76);
     this.fpFlashlightBeam.visible = false;
     this.fpHandGroup.add(this.fpFlashlightBeam);
     this.fpHandGroup.visible = false;
@@ -244,13 +326,18 @@ export class GameEngine {
 
     this.audio = new AlpineAudioEngine();
 
-    // Tactical Flashlight SpotLight
-    this.flashlight = new THREE.SpotLight('#fff3d1', 0, 56, Math.PI / 4.2, 0.58, 1.35);
-    this.flashlight.castShadow = false;
+    // True Physical Tactical SpotLight with Reflector Cookie Map & Smooth Shadows
+    this.flashlight = new THREE.SpotLight('#fff5db', 0, 74, Math.PI / 4.8, 0.62, 1.25);
+    this.flashlight.map = this.textures.flashlightCookie;
+    this.flashlight.castShadow = !this.isSoftwareGl && initialSettings.shadowsEnabled;
+    this.flashlight.shadow.mapSize.set(512, 512);
+    this.flashlight.shadow.camera.near = 0.35;
+    this.flashlight.shadow.camera.far = 68;
+    this.flashlight.shadow.bias = -0.0004;
+    this.flashlight.shadow.focus = 1;
     this.scene.add(this.flashlight);
     this.scene.add(this.flashlight.target);
 
-    // Floating forest motes
     const moteGeo = new THREE.BufferGeometry();
     this.motePositions = new Float32Array(this.moteCount * 3);
     for (let i = 0; i < this.moteCount; i++) {
@@ -265,7 +352,7 @@ export class GameEngine {
         map: this.textures.moteSprite,
         size: 0.24,
         transparent: true,
-        opacity: 0.55,
+        opacity: 0.58,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
         color: '#fef3c7',
@@ -274,7 +361,31 @@ export class GameEngine {
     this.motePoints.frustumCulled = false;
     this.scene.add(this.motePoints);
 
-    // Pooled Beacon Burst
+    // Underwater Rising Bubble Particles
+    const bubbleGeo = new THREE.BufferGeometry();
+    this.bubblePositions = new Float32Array(this.bubbleCount * 3);
+    for (let i = 0; i < this.bubbleCount; i++) {
+      this.bubblePositions[i * 3] = (Math.random() - 0.5) * 18;
+      this.bubblePositions[i * 3 + 1] = WATER_LEVEL - 0.3 - Math.random() * 3.5;
+      this.bubblePositions[i * 3 + 2] = (Math.random() - 0.5) * 18;
+    }
+    bubbleGeo.setAttribute('position', new THREE.BufferAttribute(this.bubblePositions, 3));
+    this.bubblePoints = new THREE.Points(
+      bubbleGeo,
+      new THREE.PointsMaterial({
+        map: this.textures.moteSprite,
+        size: 0.16,
+        transparent: true,
+        opacity: 0.65,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        color: '#bae6fd',
+      }),
+    );
+    this.bubblePoints.visible = false;
+    this.bubblePoints.frustumCulled = false;
+    this.scene.add(this.bubblePoints);
+
     const burstCount = 72;
     this.burstPositions = new Float32Array(burstCount * 3);
     this.burstVelocities = new Float32Array(burstCount * 3);
@@ -296,13 +407,12 @@ export class GameEngine {
     this.burstPoints.frustumCulled = false;
     this.scene.add(this.burstPoints);
 
-    // Multiplayer Client
     this.multiplayer = new MultiplayerClient({
       onStatusChange: (connected, selfId, count) =>
         this.callbacks.onMultiplayerStatus(connected, selfId, count),
       onRoomInit: (data) => {
         if (data.seed !== this.sampler.seed) {
-          this.rebuildWorldSeed(data.seed);
+          this.rebuildWorldSeed(data.seed, this.settings.terrainPreset);
           this.callbacks.onSeedSync(data.seed);
         }
         this.chunkManager.syncActivatedBeacons(data.activatedBeacons);
@@ -312,7 +422,10 @@ export class GameEngine {
         }
         this.callbacks.onChatHistory(data.chatHistory);
       },
-      onPlayerJoin: (player) => this.upsertRemotePlayer(player),
+      onPlayerJoin: (player) => {
+        this.upsertRemotePlayer(player);
+        this.pushLog('system', `${player.name} bergabung ke server`);
+      },
       onPlayerMove: (m) => {
         const rp = this.remotePlayers.get(m.id);
         if (!rp) return;
@@ -328,6 +441,7 @@ export class GameEngine {
       onBeaconLit: (beaconId, byName, totalLit) => {
         this.chunkManager.syncActivatedBeacons([beaconId]);
         this.audio.playBeaconChime();
+        this.pushLog('beacon', `${byName} menyalakan Ridge Beacon (${totalLit}/${TARGET_BEACONS})`);
         this.callbacks.onBeaconActivated(totalLit, TARGET_BEACONS, byName);
         if (totalLit >= TARGET_BEACONS && this.phase === 'playing') {
           this.setPhase('victory');
@@ -337,9 +451,9 @@ export class GameEngine {
       onChatMessage: (msg) => this.callbacks.onChatMessage(msg),
     });
 
-    // Spawn player safely
     const spawnY = this.sampler.getHeight(0, 0);
     this.playerPos.set(0, Math.max(WATER_LEVEL + 1.5, spawnY), 0);
+    this.pushLog('system', `World "${initialSettings.worldName}" siap (Seed ${initialSettings.worldSeed})`);
 
     this.applySettings(initialSettings);
     this.chunkManager.update(0, this.playerPos.x, this.playerPos.z, 0, true);
@@ -353,13 +467,35 @@ export class GameEngine {
     this.scheduleNextFrame();
   }
 
-  private rebuildWorldSeed(seed: number): void {
-    this.sampler = new TerrainSampler(seed);
+  public pushLog(category: CharacterLogEntry['category'], message: string): void {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    this.logSeq++;
+    this.characterLogs = [
+      {
+        id: `log-${this.logSeq}`,
+        timeLabel: `${hh}:${mm}:${ss}`,
+        category,
+        message,
+      },
+      ...this.characterLogs,
+    ].slice(0, MAX_LOGS);
+  }
+
+  private rebuildWorldSeed(seed: number, terrainPreset: GameSettings['terrainPreset']): void {
+    this.sampler = new TerrainSampler(seed, terrainPreset);
+    this.weatherAndFire.clearFires();
     this.chunkManager.setSampler(this.sampler);
+    this.villagers.syncVillages([], this.sampler);
     const spawnY = this.sampler.getHeight(0, 0);
     this.playerPos.set(0, Math.max(WATER_LEVEL + 1.5, spawnY), 0);
     this.playerVel.set(0, 0, 0);
+    this.distanceTraveledM = 0;
     this.chunkManager.update(0, this.playerPos.x, this.playerPos.z, this.elapsed, true);
+    this.villagers.syncVillages(this.chunkManager.getLoadedVillages(), this.sampler);
+    this.pushLog('system', `Terrain dibuat ulang · Seed ${seed} (${terrainPreset})`);
   }
 
   private upsertRemotePlayer(p: RemotePlayerPayload): void {
@@ -381,6 +517,7 @@ export class GameEngine {
       p.customSkin,
       this.textures.contactShadow,
       this.isSoftwareGl,
+      this.animeController.uniform,
       p.name,
     );
     rig.group.position.set(p.x, p.y, p.z);
@@ -423,6 +560,7 @@ export class GameEngine {
       if (this.settings.multiplayerEnabled) {
         this.connectMultiplayer();
       }
+      this.pushLog('system', 'Memulai eksplorasi lapangan');
     } else {
       this.heldKeys.clear();
       this.justPressedKeys.clear();
@@ -467,14 +605,17 @@ export class GameEngine {
       try {
         this.renderer.domElement.requestPointerLock?.();
       } catch {
-        // Fallback drag-look stays active
+        // Drag look fallback remains active
       }
     }
   }
 
   public applySettings(next: GameSettings): void {
-    const seedChanged = next.worldSeed !== this.settings.worldSeed;
+    const seedChanged =
+      next.worldSeed !== this.settings.worldSeed ||
+      next.terrainPreset !== this.settings.terrainPreset;
     const timePresetChanged = next.timePreset !== this.settings.timePreset;
+    const renderStyleChanged = next.renderStyle !== this.settings.renderStyle;
     const skinChanged =
       next.skinId !== this.settings.skinId ||
       next.customSkinDataUrl !== this.settings.customSkinDataUrl;
@@ -486,7 +627,7 @@ export class GameEngine {
     this.settings = { ...next };
 
     if (seedChanged) {
-      this.rebuildWorldSeed(next.worldSeed);
+      this.rebuildWorldSeed(next.worldSeed, next.terrainPreset);
     }
 
     if (timePresetChanged) {
@@ -496,9 +637,18 @@ export class GameEngine {
     if (skinChanged) {
       if (next.customSkinDataUrl) {
         this.localCharacter.setSkinFromDataUrl(next.customSkinDataUrl);
+        this.pushLog('system', 'Skin Minecraft custom PNG diaktifkan');
       } else {
         this.localCharacter.setSkinFromPalette(next.skinId);
+        this.pushLog('system', `Skin karakter diganti ke ${next.skinId}`);
       }
+    }
+
+    if (renderStyleChanged) {
+      this.pushLog(
+        'system',
+        `Gaya grafis diubah ke ${next.renderStyle === 'anime' ? 'Anime Cel' : 'Realistic PBR'}`,
+      );
     }
 
     if (profileChanged && next.multiplayerEnabled) {
@@ -514,12 +664,26 @@ export class GameEngine {
       }
     }
 
+    const isAnime = next.renderStyle === 'anime';
+    this.animeController.setAnimeMode(isAnime);
+    this.skyAndClouds.setAnimeMode(isAnime);
+    this.postProcess.setConfig({
+      ssaoEnabled: next.ssaoEnabled,
+      bloomEnabled: next.bloomEnabled,
+      godRaysEnabled: next.godRaysEnabled,
+      lensFlareEnabled: next.lensFlareEnabled,
+      underwaterFxEnabled: next.underwaterFxEnabled,
+      animeMode: isAnime,
+    });
+    this.weatherAndFire.setWeatherPreset(next.weatherPreset);
+
     this.chunkManager.setAutoCleanCache(next.autoCleanCache);
     this.chunkManager.setQualityAndRadius(next.quality, next.chunkRadius);
     this.skyAndClouds.setCloudSettings(next.cloudQuality, next.cloudCoverage);
     this.skyAndClouds.setAuroraSettings(next.auroraEnabled, next.auroraIntensity);
-    this.skyAndClouds.setShadowsEnabled(next.shadowsEnabled);
+    this.skyAndClouds.setShadowSettings(next.shadowsEnabled, next.shadowQuality);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && next.shadowsEnabled;
+    this.flashlight.castShadow = !this.isSoftwareGl && next.shadowsEnabled;
 
     if (this.camera.fov !== next.fov) {
       this.camera.fov = next.fov;
@@ -531,7 +695,9 @@ export class GameEngine {
   }
 
   public purgeCacheNow(): number {
-    return this.chunkManager.purgeUnusedCache();
+    const count = this.chunkManager.purgeUnusedCache();
+    this.pushLog('system', `Cache dibersihkan (${count} chunk dihapus)`);
+    return count;
   }
 
   public sendChat(text: string): void {
@@ -542,6 +708,7 @@ export class GameEngine {
     const spawnY = this.sampler.getHeight(0, 0);
     this.playerPos.set(0, Math.max(WATER_LEVEL + 1.5, spawnY), 0);
     this.playerVel.set(0, 0, 0);
+    this.pushLog('move', 'Kembali ke Base Camp (0, 0)');
   }
 
   public playUiSound(): void {
@@ -600,6 +767,7 @@ export class GameEngine {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.postProcess.resize(w, h);
   };
 
   private handleBlur = (): void => {
@@ -613,6 +781,11 @@ export class GameEngine {
 
   private handleKeyDown = (e: KeyboardEvent): void => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    if (e.code === 'F3') {
+      e.preventDefault();
+      this.callbacks.onToggleDebugKey?.();
+      return;
+    }
     if (!this.heldKeys.has(e.code)) {
       this.justPressedKeys.add(e.code);
     }
@@ -721,59 +894,237 @@ export class GameEngine {
     const dt = Math.min(rawDt, 0.05);
     this.elapsed += dt;
 
+    if (rawDt > 0.0005) {
+      const instantFps = Math.min(240, 1 / rawDt);
+      this.smoothedFps = THREE.MathUtils.lerp(this.smoothedFps, instantFps, 0.08);
+      this.smoothedFrameMs = THREE.MathUtils.lerp(this.smoothedFrameMs, rawDt * 1000, 0.08);
+    }
+
     if (this.settings.autoDayCycle && this.phase === 'playing') {
       this.timeNormalized = (this.timeNormalized + dt * 0.006 * this.settings.dayCycleSpeed) % 1.0;
     }
 
+    const isNightOrDusk = this.timeNormalized < 0.25 || this.timeNormalized > 0.72;
+    this.underwaterDepth = Math.max(0, WATER_LEVEL - this.camera.position.y);
+    const rawUw = THREE.MathUtils.smoothstep(this.underwaterDepth, -0.02, 0.16);
+    this.underwaterMix = THREE.MathUtils.damp(this.underwaterMix, rawUw, 12, dt);
+
+    let weatherState = {
+      activeWeather: 'clear' as 'clear' | 'rain' | 'storm' | 'snow',
+      weatherLabel: 'Clear Alpine',
+      stormFactor: 0,
+      rainIntensity: 0,
+      lightningFlash: 0,
+      activeFires: 0,
+      lightningStrikesTotal: 0,
+      activeParticles: this.moteCount,
+    };
+
     if (this.phase === 'menu') {
       this.updateTitleCamera(dt);
       this.chunkManager.update(dt, this.camera.position.x, this.camera.position.z, this.elapsed);
+      this.villagers.syncVillages(this.chunkManager.getLoadedVillages(), this.sampler);
+      this.villagers.update(dt, this.elapsed, this.camera.position, this.sampler, isNightOrDusk);
       this.birds.update(dt, this.elapsed, this.camera.position.x, this.camera.position.z, this.sampler);
-      this.skyAndClouds.update(
+      weatherState = this.weatherAndFire.update(
+        dt,
+        this.elapsed,
+        this.camera.position,
+        this.sampler,
+        this.chunkManager,
+        {
+          onLogEvent: () => {},
+          onThunderSound: () => {},
+        },
+      );
+      const camBiome = this.sampler.sampleBiome(this.camera.position.x, this.camera.position.z);
+      const bioAtmo = getBiomeAtmosphere(camBiome.biomeName);
+      const atmo = this.skyAndClouds.update(
         this.elapsed,
         this.timeNormalized,
         this.settings.fogDensity,
         this.camera.position,
         this.camera.position,
+        weatherState.stormFactor,
+        weatherState.lightningFlash,
+        bioAtmo.fogTintHex,
+        bioAtmo.fogTintBlend,
+        bioAtmo.fogDensityMult,
+        bioAtmo.ambientTintHex,
+        this.underwaterMix,
+        dt,
+      );
+      this.chunkManager.updateWaterAndTerrainEnvironment(
+        this.elapsed,
+        atmo.sunDirection,
+        atmo.sunElevation,
+        atmo.sunColor,
+        atmo.horizonColor,
+        this.settings.causticsEnabled,
+      );
+      this.updateVolumetricShafts(atmo, this.camera.position, weatherState.stormFactor);
+      this.postProcess.updateSunScreen(
+        this.camera,
+        atmo.sunDirection,
+        atmo.sunElevation,
+        atmo.sunColor,
+        1.0 - weatherState.stormFactor * 0.85,
+        this.elapsed,
+        this.underwaterMix,
+        this.underwaterDepth,
       );
     } else if (this.phase === 'playing') {
-      this.updateGameplay(dt);
       this.chunkManager.update(dt, this.playerPos.x, this.playerPos.z, this.elapsed);
       this.chunkManager.stepPhysicsProps(dt, this.playerPos, this.playerVel);
+      this.villagers.syncVillages(this.chunkManager.getLoadedVillages(), this.sampler);
+      this.villagers.update(dt, this.elapsed, this.playerPos, this.sampler, isNightOrDusk);
       this.birds.update(dt, this.elapsed, this.playerPos.x, this.playerPos.z, this.sampler);
+      weatherState = this.weatherAndFire.update(
+        dt,
+        this.elapsed,
+        this.playerPos,
+        this.sampler,
+        this.chunkManager,
+        {
+          onLogEvent: (cat, msg) => this.pushLog(cat, msg),
+          onThunderSound: (distNorm) => this.audio.playThunder(distNorm),
+        },
+      );
+      const playerBiome = this.sampler.sampleBiome(this.playerPos.x, this.playerPos.z);
+      const bioAtmo = getBiomeAtmosphere(playerBiome.biomeName);
+      this.updateGameplay(dt, weatherState, playerBiome.biomeName, bioAtmo);
       this.updateRemotePlayers(dt);
-      this.skyAndClouds.update(
+      const atmo = this.skyAndClouds.update(
         this.elapsed,
         this.timeNormalized,
         this.settings.fogDensity,
         this.playerPos,
         this.camera.position,
+        weatherState.stormFactor,
+        weatherState.lightningFlash,
+        bioAtmo.fogTintHex,
+        bioAtmo.fogTintBlend,
+        bioAtmo.fogDensityMult,
+        bioAtmo.ambientTintHex,
+        this.underwaterMix,
+        dt,
       );
-      this.updateMotes(dt);
+      this.chunkManager.updateWaterAndTerrainEnvironment(
+        this.elapsed,
+        atmo.sunDirection,
+        atmo.sunElevation,
+        atmo.sunColor,
+        atmo.horizonColor,
+        this.settings.causticsEnabled,
+      );
+      this.updateVolumetricShafts(atmo, this.playerPos, weatherState.stormFactor);
+      this.postProcess.updateSunScreen(
+        this.camera,
+        atmo.sunDirection,
+        atmo.sunElevation,
+        atmo.sunColor,
+        1.0 - weatherState.stormFactor * 0.85,
+        this.elapsed,
+        this.underwaterMix,
+        this.underwaterDepth,
+      );
+      this.updateMotes(dt, bioAtmo);
+      this.updateBubbles(dt);
       this.updateBurst(dt);
     } else {
+      this.villagers.update(dt, this.elapsed, this.playerPos, this.sampler, isNightOrDusk);
       this.birds.update(dt, this.elapsed, this.playerPos.x, this.playerPos.z, this.sampler);
       this.updateRemotePlayers(dt);
-      this.skyAndClouds.update(
+      const playerBiome = this.sampler.sampleBiome(this.playerPos.x, this.playerPos.z);
+      const bioAtmo = getBiomeAtmosphere(playerBiome.biomeName);
+      const atmo = this.skyAndClouds.update(
         this.elapsed,
         this.timeNormalized,
         this.settings.fogDensity,
         this.playerPos,
         this.camera.position,
+        0,
+        0,
+        bioAtmo.fogTintHex,
+        bioAtmo.fogTintBlend,
+        bioAtmo.fogDensityMult,
+        bioAtmo.ambientTintHex,
+        this.underwaterMix,
+        dt,
+      );
+      this.chunkManager.updateWaterAndTerrainEnvironment(
+        this.elapsed,
+        atmo.sunDirection,
+        atmo.sunElevation,
+        atmo.sunColor,
+        atmo.horizonColor,
+        this.settings.causticsEnabled,
+      );
+      this.updateVolumetricShafts(atmo, this.playerPos, 0);
+      this.postProcess.updateSunScreen(
+        this.camera,
+        atmo.sunDirection,
+        atmo.sunElevation,
+        atmo.sunColor,
+        1,
+        this.elapsed,
+        this.underwaterMix,
+        this.underwaterDepth,
       );
     }
 
     this.justPressedKeys.clear();
-    this.renderer.render(this.scene, this.camera);
+    this.postProcess.render(this.scene, this.camera);
     this.scheduleNextFrame();
   };
+
+  private updateVolumetricShafts(
+    atmo: { sunDirection: THREE.Vector3; sunElevation: number; sunColor: THREE.Color },
+    anchor: THREE.Vector3,
+    stormFactor: number,
+  ): void {
+    const show =
+      this.settings.volumetricLightEnabled &&
+      !this.isSoftwareGl &&
+      atmo.sunElevation > 0.04 &&
+      stormFactor < 0.7 &&
+      this.underwaterMix < 0.45;
+    this.sunShaftGroup.visible = show;
+    if (!show) return;
+
+    this.sunShaftGroup.position.set(anchor.x, anchor.y, anchor.z);
+    _shaftQuat.setFromUnitVectors(_shaftUp, atmo.sunDirection);
+    this.sunShaftGroup.quaternion.copy(_shaftQuat);
+    this.sunShaftMat.uniforms.uColor.value.copy(atmo.sunColor);
+    this.sunShaftMat.uniforms.uTime.value = this.elapsed;
+    this.sunShaftMat.uniforms.uOpacity.value =
+      0.048 * Math.min(1, atmo.sunElevation * 2.5) * (1 - stormFactor);
+  }
 
   private updateRemotePlayers(dt: number): void {
     for (const rp of this.remotePlayers.values()) {
       rp.rig.group.position.lerp(rp.targetPos, 1 - Math.exp(-12 * dt));
       const diff = ((rp.targetYaw - rp.rig.group.rotation.y + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
       rp.rig.group.rotation.y += diff * (1 - Math.exp(-14 * dt));
-      rp.rig.animate(dt, this.elapsed, rp.moving, rp.sprinting, rp.targetPitch, rp.flashlight);
+      rp.rig.animate(
+        dt,
+        this.elapsed,
+        rp.moving,
+        rp.sprinting,
+        rp.targetPitch,
+        rp.flashlight,
+        this.settings.volumetricLightEnabled,
+        {
+          enabled: this.settings.footIkEnabled,
+          sampler: this.sampler,
+          grounded: true,
+          inWater: rp.rig.group.position.y < WATER_LEVEL - 0.15,
+          worldX: rp.rig.group.position.x,
+          worldY: rp.rig.group.position.y,
+          worldZ: rp.rig.group.position.z,
+          yaw: rp.rig.group.rotation.y,
+        },
+      );
     }
   }
 
@@ -795,10 +1146,26 @@ export class GameEngine {
     this.camera.lookAt(_lookTarget);
   }
 
-  private updateGameplay(dt: number): void {
+  private updateGameplay(
+    dt: number,
+    weatherState: {
+      weatherLabel: string;
+      rainIntensity: number;
+      activeFires: number;
+      lightningStrikesTotal: number;
+      activeParticles: number;
+    },
+    biomeName: string,
+    bioAtmo: ReturnType<typeof getBiomeAtmosphere>,
+  ): void {
+    const rawYawDiff = ((this.yaw - this.prevYaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+    this.yawVel = rawYawDiff / Math.max(0.001, dt);
+    this.prevYaw = this.yaw;
+
     if (this.justPressedKeys.has('KeyF')) {
       if (this.batteryPct > 2) {
         this.flashlightOn = !this.flashlightOn;
+        this.pushLog('system', this.flashlightOn ? 'Senter taktis dinyalakan' : 'Senter taktis dimatikan');
       } else {
         this.flashlightOn = false;
       }
@@ -815,7 +1182,6 @@ export class GameEngine {
       this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
     }
 
-    // Flashlight battery drain & passive solar/kinetic recharge
     if (this.flashlightOn) {
       this.batteryPct = Math.max(0, this.batteryPct - dt * 1.15);
       if (this.batteryPct <= 0) this.flashlightOn = false;
@@ -835,35 +1201,61 @@ export class GameEngine {
     const moving = _moveDir.lengthSq() > 0.001;
     if (moving) _moveDir.normalize();
 
+    const isCreative = this.settings.gameMode === 'creative';
     const wantsSprint = this.heldKeys.has('ShiftLeft') || this.heldKeys.has('ShiftRight');
-    const isSprinting = wantsSprint && moving && this.stamina > 3;
+    const isSprinting = wantsSprint && moving && (isCreative || this.stamina > 3);
 
-    if (isSprinting) {
+    if (isCreative) {
+      this.stamina = 100;
+    } else if (isSprinting) {
       this.stamina = Math.max(0, this.stamina - dt * 22);
     } else {
       this.stamina = Math.min(100, this.stamina + dt * (moving ? 10 : 18));
     }
 
     const groundY = this.sampler.getHeight(this.playerPos.x, this.playerPos.z);
-    const inWater = this.playerPos.y < WATER_LEVEL - 0.15;
-    const deepWater = groundY < WATER_LEVEL - 1.05;
+    const inWater = this.playerPos.y < WATER_LEVEL - 0.12;
+    const deepWater = groundY < WATER_LEVEL - 0.85;
+    const diving = this.heldKeys.has('KeyC') || this.heldKeys.has('ControlLeft');
 
-    const baseSpeed = inWater ? 4.6 : isSprinting ? 14.0 : 7.8;
+    if (inWater && !this.wasInWater) {
+      this.pushLog('move', 'Menyelam ke dalam aliran air');
+    } else if (!inWater && this.wasInWater) {
+      this.pushLog('move', 'Naik kembali ke daratan');
+    }
+    this.wasInWater = inWater;
+
+    const baseSpeed = isCreative
+      ? isSprinting
+        ? 20.0
+        : 11.0
+      : inWater
+        ? isSprinting
+          ? 6.4
+          : 4.9
+        : isSprinting
+          ? 14.0
+          : 7.8;
     const targetVx = _moveDir.x * baseSpeed;
     const targetVz = _moveDir.z * baseSpeed;
 
-    const accel = inWater ? 6.5 : this.grounded ? 14.0 : 5.5;
+    const accel = inWater ? 6.2 : this.grounded ? 14.0 : 5.5;
     this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, targetVx, accel, dt);
     this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, targetVz, accel, dt);
 
-    // Buoyancy & Swimming physics in rivers/lakes
     if (inWater) {
       const submergeDepth = WATER_LEVEL - this.playerPos.y;
-      const buoyancy = Math.min(28, submergeDepth * 26.0);
-      this.playerVel.y += (buoyancy - 14.0) * dt;
-      this.playerVel.y *= Math.exp(-3.5 * dt);
+      const neutralBuoyancy = Math.min(14.0, Math.max(0, submergeDepth) * 9.5);
+      this.playerVel.y += (neutralBuoyancy - 8.2) * dt;
+      this.playerVel.y *= Math.exp(-3.8 * dt);
+
       if (this.heldKeys.has('Space')) {
-        this.playerVel.y = Math.min(5.2, this.playerVel.y + 18.0 * dt);
+        this.playerVel.y = Math.min(6.0, this.playerVel.y + 20.0 * dt);
+      } else if (diving) {
+        this.playerVel.y = Math.max(-5.8, this.playerVel.y - 17.5 * dt);
+      } else if (moving && Math.abs(this.pitch) > 0.22) {
+        // Free-swimming dive/climb following camera look pitch
+        this.playerVel.y += Math.sin(this.pitch) * 10.5 * dt;
       }
     } else {
       this.playerVel.y -= 24.0 * dt;
@@ -875,16 +1267,19 @@ export class GameEngine {
       this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
     }
 
-    if (!inWater && this.jumpBufferTimer > 0 && this.coyoteTimer > 0) {
-      this.playerVel.y = 9.6;
+    if (!inWater && this.jumpBufferTimer > 0 && (this.coyoteTimer > 0 || isCreative)) {
+      this.playerVel.y = isCreative ? 11.5 : 9.6;
       this.grounded = false;
       this.coyoteTimer = 0;
       this.jumpBufferTimer = 0;
       this.audio.playJump();
     }
 
+    const prevX = this.playerPos.x;
+    const prevZ = this.playerPos.z;
     this.playerPos.x += this.playerVel.x * dt;
     this.playerPos.z += this.playerVel.z * dt;
+    this.distanceTraveledM += Math.hypot(this.playerPos.x - prevX, this.playerPos.z - prevZ);
 
     const colliders = this.chunkManager.getNearbyColliders(this.playerPos.x, this.playerPos.z);
     const playerRadius = 0.55;
@@ -904,7 +1299,7 @@ export class GameEngine {
 
     this.playerPos.y += this.playerVel.y * dt;
     const newGroundY = this.sampler.getHeight(this.playerPos.x, this.playerPos.z);
-    const minY = deepWater ? newGroundY : Math.max(newGroundY, WATER_LEVEL - 1.15);
+    const minY = deepWater || diving ? newGroundY : Math.max(newGroundY, WATER_LEVEL - 1.2);
 
     if (this.playerPos.y <= minY) {
       if (!this.grounded && this.playerVel.y < -6.0 && !inWater) {
@@ -950,26 +1345,49 @@ export class GameEngine {
       this.bobPhase = THREE.MathUtils.damp(this.bobPhase, 0, 6, dt);
     }
 
-    this.audio.updateWind(this.playerPos.y, horizSpeed, this.elapsed);
+    this.audio.updateWindAndRain(
+      this.playerPos.y,
+      horizSpeed,
+      this.elapsed,
+      weatherState.rainIntensity,
+      bioAtmo.windMultiplier,
+      this.underwaterMix,
+    );
 
-    // Update Minecraft character rig animation
+    // Update Minecraft character rig animation + Fluid Articulated Joints + Foot IK
     this.localCharacter.group.position.copy(this.playerPos);
     this.localCharacter.group.rotation.y = this.yaw;
-    this.localCharacter.animate(
+    const ikRes = this.localCharacter.animate(
       dt,
       this.elapsed,
       this.isMovingNow,
       isSprinting,
       this.pitch,
       this.flashlightOn,
+      this.settings.volumetricLightEnabled,
+      {
+        enabled: this.settings.footIkEnabled,
+        sampler: this.sampler,
+        grounded: this.grounded,
+        inWater,
+        worldX: this.playerPos.x,
+        worldY: this.playerPos.y,
+        worldZ: this.playerPos.z,
+        yaw: this.yaw,
+        verticalVel: this.playerVel.y,
+        yawVel: this.yawVel,
+      },
     );
+    this.footIkLeft = ikRes.leftOffset;
+    this.footIkRight = ikRes.rightOffset;
 
-    // First-person arm bob & flashlight beam
-    this.fpFlashlightBeam.visible = this.flashlightOn;
-    this.fpHandGroup.position.y = Math.sin(this.bobPhase) * 0.024;
-    this.fpHandGroup.position.x = Math.cos(this.bobPhase * 0.5) * 0.016;
+    this.fpFlashlightBeam.visible = this.flashlightOn && this.settings.volumetricLightEnabled;
+    this.fpFlashlightBeamMat.uniforms.uTime.value = this.elapsed;
+    this.fpHandGroup.position.y = Math.sin(this.bobPhase) * 0.022 + Math.sin(this.elapsed * 2.1) * 0.005;
+    this.fpHandGroup.position.x = Math.cos(this.bobPhase * 0.5) * 0.015;
+    this.fpHandGroup.rotation.z = THREE.MathUtils.clamp(-this.yawVel * 0.035, -0.1, 0.1);
 
-    const targetFov = this.settings.fov + (isSprinting ? 6.5 : 0);
+    const targetFov = this.settings.fov + (isSprinting ? 6.5 : 0) - this.underwaterMix * 6.0;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 8, dt);
       this.camera.updateProjectionMatrix();
@@ -1012,25 +1430,37 @@ export class GameEngine {
       this.camera.lookAt(_lookTarget);
     }
 
-    // Flashlight SpotLight beam tracking
+    // Physical Tactical Flashlight (originates at actual 1st/3rd person lens world position & smoothly tracks gaze)
     this.flashlight.intensity = THREE.MathUtils.damp(
       this.flashlight.intensity,
-      this.flashlightOn ? 8.5 : 0,
+      this.flashlightOn ? (this.underwaterMix > 0.35 ? 11.5 : 9.4) : 0,
       14,
       dt,
     );
-    if (this.flashlight.intensity > 0.05) {
-      const originY = this.playerPos.y + 1.48;
-      this.flashlight.position.set(this.playerPos.x, originY, this.playerPos.z);
-      this.flashlight.target.position.set(
-        this.playerPos.x - Math.sin(this.yaw) * Math.cos(this.pitch) * 16,
-        originY + Math.sin(this.pitch) * 16,
-        this.playerPos.z - Math.cos(this.yaw) * Math.cos(this.pitch) * 16,
+    if (this.flashlight.intensity > 0.04) {
+      this.camera.updateMatrixWorld();
+      this.localCharacter.group.updateMatrixWorld();
+      if (this.settings.perspective === 'first') {
+        this.fpLensAnchor.getWorldPosition(_flashOrigin);
+      } else {
+        this.localCharacter.flashlightLens.getWorldPosition(_flashOrigin);
+      }
+      _flashAimDir.set(
+        -Math.sin(this.yaw) * Math.cos(this.pitch),
+        Math.sin(this.pitch),
+        -Math.cos(this.yaw) * Math.cos(this.pitch),
       );
+      _flashDesiredTarget.copy(this.camera.position).addScaledVector(_flashAimDir, 22);
+      if (this.flashlightTargetSmoothed.lengthSq() < 0.001) {
+        this.flashlightTargetSmoothed.copy(_flashDesiredTarget);
+      } else {
+        this.flashlightTargetSmoothed.lerp(_flashDesiredTarget, 1 - Math.exp(-16 * dt));
+      }
+      this.flashlight.position.copy(_flashOrigin);
+      this.flashlight.target.position.copy(this.flashlightTargetSmoothed);
       this.flashlight.target.updateMatrixWorld();
     }
 
-    // Beacon proximity & interaction
     const beacons = this.chunkManager.getLoadedBeacons();
     let nearestUnlit: WorldBeacon | null = null;
     let nearestDistSq = Infinity;
@@ -1049,6 +1479,7 @@ export class GameEngine {
 
     const nearestDist = nearestUnlit ? Math.sqrt(nearestDistSq) : null;
     const canActivate = nearestUnlit !== null && nearestDist !== null && nearestDist < 4.6;
+    const nearbyVillager = !canActivate ? this.villagers.getNearestVillager(this.playerPos, 4.6) : null;
 
     if (canActivate && nearestUnlit && this.justPressedKeys.has('KeyE')) {
       if (this.chunkManager.activateBeacon(nearestUnlit)) {
@@ -1059,15 +1490,22 @@ export class GameEngine {
           this.multiplayer.sendBeaconActivate(nearestUnlit.id);
         }
         const lit = this.chunkManager.getActivatedCount();
+        this.pushLog('beacon', `Ridge Beacon diaktifkan (${lit}/${TARGET_BEACONS})`);
         this.callbacks.onBeaconActivated(lit, TARGET_BEACONS);
         if (lit >= TARGET_BEACONS) {
           this.setPhase('victory');
           this.callbacks.onPhaseChange('victory');
         }
       }
+    } else if (nearbyVillager && this.justPressedKeys.has('KeyE')) {
+      const dialog = this.villagers.talkToVillager(nearbyVillager.id);
+      if (dialog) {
+        this.audio.playUiClick();
+        this.pushLog('villager', `${dialog.speaker} (${dialog.role}): "${dialog.line}"`);
+        this.callbacks.onVillagerTalk?.(dialog.speaker, dialog.role, dialog.line);
+      }
     }
 
-    // Throttled Multiplayer Position Broadcast (~16Hz)
     if (this.settings.multiplayerEnabled) {
       this.netSyncTimer += dt;
       if (this.netSyncTimer >= 0.062) {
@@ -1085,7 +1523,6 @@ export class GameEngine {
       }
     }
 
-    // Throttled HUD update (15Hz)
     this.hudTimer += dt;
     if (this.hudTimer >= 0.066) {
       this.hudTimer = 0;
@@ -1101,12 +1538,25 @@ export class GameEngine {
         nearestBearing = ((THREE.MathUtils.radToDeg(Math.atan2(dx, -dz)) % 360) + 360) % 360;
       }
 
-      const biome = this.sampler.sampleBiome(this.playerPos.x, this.playerPos.z);
+      if (biomeName !== this.lastBiomeName) {
+        if (this.lastBiomeName) {
+          this.pushLog('biome', `Memasuki bioma ${biomeName} (${bioAtmo.atmosphereTag})`);
+        }
+        this.lastBiomeName = biomeName;
+      }
+
       const villages = this.chunkManager.getLoadedVillages().map((v) => ({
         x: v.worldX,
         z: v.worldZ,
         name: v.name,
       }));
+
+      const chunkX = Math.floor((this.playerPos.x + CHUNK_SIZE * 0.5) / CHUNK_SIZE);
+      const chunkZ = Math.floor((this.playerPos.z + CHUNK_SIZE * 0.5) / CHUNK_SIZE);
+      const chunkLocalX = Math.round(this.playerPos.x - chunkX * CHUNK_SIZE);
+      const chunkLocalZ = Math.round(this.playerPos.z - chunkZ * CHUNK_SIZE);
+      const angle = (this.timeNormalized - 0.25) * Math.PI * 2.0;
+      const sunElevationDeg = Math.round(THREE.MathUtils.radToDeg(Math.asin(Math.sin(angle))));
 
       this.callbacks.onHudUpdate({
         altitudeMeters: Math.round(980 + this.playerPos.y * 14),
@@ -1117,6 +1567,8 @@ export class GameEngine {
         yawRad: this.yaw,
         speedKmh: Math.round(horizSpeed * 3.6),
         inWater,
+        underwater: this.underwaterMix > 0.25,
+        underwaterDepth: Number(this.underwaterDepth.toFixed(1)),
         activeChunks: this.chunkManager.getActiveChunkCount(),
         cachedDisposedChunks: this.chunkManager.getDisposedChunkCount(),
         gpuGeometries: this.renderer.info.memory.geometries,
@@ -1126,12 +1578,23 @@ export class GameEngine {
         nearestBeaconDist: nearestDist !== null ? Math.round(nearestDist) : null,
         nearestBeaconBearing: nearestBearing !== null ? Math.round(nearestBearing) : null,
         canActivateBeacon: canActivate,
+        nearbyVillager: nearbyVillager
+          ? {
+              name: nearbyVillager.name,
+              role: nearbyVillager.role,
+              distance: Number(nearbyVillager.distance.toFixed(1)),
+            }
+          : null,
+        villagerCount: this.villagers.getVillagerCount(),
         stamina: Math.round(this.stamina),
         isSprinting,
         flashlightOn: this.flashlightOn,
         batteryPct: Math.round(this.batteryPct),
         timeOfDayNormalized: this.timeNormalized,
-        biomeLabel: biome.biomeName,
+        biomeLabel: biomeName,
+        biomeAtmosphereTag: bioAtmo.atmosphereTag,
+        weatherLabel: weatherState.weatherLabel,
+        activeFires: weatherState.activeFires,
         pointerLocked: this.pointerLocked,
         beacons: beacons.map((b) => ({ id: b.id, x: b.x, z: b.z, activated: b.activated })),
         villages,
@@ -1144,16 +1607,44 @@ export class GameEngine {
           yaw: rp.rig.group.rotation.y,
           skinId: rp.skinId,
         })),
+        characterLogs: this.characterLogs,
+        debug: {
+          fps: Math.round(this.smoothedFps),
+          frameTimeMs: Number(this.smoothedFrameMs.toFixed(1)),
+          chunkX,
+          chunkZ,
+          chunkLocalX,
+          chunkLocalZ,
+          posY: Number(this.playerPos.y.toFixed(2)),
+          pitchDeg: Math.round(THREE.MathUtils.radToDeg(this.pitch)),
+          weatherLabel: weatherState.weatherLabel,
+          sunElevationDeg,
+          activeFires: weatherState.activeFires,
+          burnedTrees: this.chunkManager.getTotalBurnedTrees(),
+          lightningCount: weatherState.lightningStrikesTotal,
+          particleCount: weatherState.activeParticles + this.moteCount,
+          footIkLeft: Number(this.footIkLeft.toFixed(3)),
+          footIkRight: Number(this.footIkRight.toFixed(3)),
+          distanceTraveledM: Math.round(this.distanceTraveledM),
+          rendererMode: this.rendererMode,
+          renderStyle: this.settings.renderStyle,
+        },
       });
     }
   }
 
-  private updateMotes(dt: number): void {
+  private updateMotes(dt: number, bioAtmo: ReturnType<typeof getBiomeAtmosphere>): void {
+    const moteMat = this.motePoints.material as THREE.PointsMaterial;
+    _moteTargetColor.set(bioAtmo.moteColorHex);
+    moteMat.color.lerp(_moteTargetColor, 1 - Math.exp(-3.0 * dt));
+    moteMat.size = THREE.MathUtils.damp(moteMat.size, bioAtmo.moteSize, 4.0, dt);
+
+    const spd = bioAtmo.moteSpeedMult;
     const pos = this.motePoints.geometry.attributes.position as THREE.BufferAttribute;
     for (let i = 0; i < this.moteCount; i++) {
-      let x = pos.getX(i) + Math.sin(this.elapsed * 0.6 + i) * 0.35 * dt;
-      let y = pos.getY(i) + Math.cos(this.elapsed * 0.45 + i * 0.7) * 0.25 * dt;
-      let z = pos.getZ(i) + Math.cos(this.elapsed * 0.5 + i * 1.3) * 0.35 * dt;
+      let x = pos.getX(i) + Math.sin(this.elapsed * 0.6 * spd + i) * 0.35 * spd * dt;
+      let y = pos.getY(i) + Math.cos(this.elapsed * 0.45 * spd + i * 0.7) * 0.25 * spd * dt;
+      let z = pos.getZ(i) + Math.cos(this.elapsed * 0.5 * spd + i * 1.3) * 0.35 * spd * dt;
 
       if (x - this.playerPos.x > 26) x -= 52;
       if (x - this.playerPos.x < -26) x += 52;
@@ -1162,6 +1653,27 @@ export class GameEngine {
       if (y - this.playerPos.y > 14) y -= 16;
       if (y - this.playerPos.y < -3) y += 16;
 
+      pos.setXYZ(i, x, y, z);
+    }
+    pos.needsUpdate = true;
+  }
+
+  private updateBubbles(dt: number): void {
+    const active = this.underwaterMix > 0.1 || this.playerPos.y < WATER_LEVEL;
+    this.bubblePoints.visible = active;
+    if (!active) return;
+
+    const pos = this.bubblePoints.geometry.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < this.bubbleCount; i++) {
+      let x = pos.getX(i) + Math.sin(this.elapsed * 2.2 + i) * 0.35 * dt;
+      let y = pos.getY(i) + (1.35 + (i % 5) * 0.25) * dt;
+      let z = pos.getZ(i) + Math.cos(this.elapsed * 1.9 + i) * 0.35 * dt;
+
+      if (y > WATER_LEVEL - 0.08 || Math.abs(x - this.playerPos.x) > 12 || Math.abs(z - this.playerPos.z) > 12) {
+        x = this.playerPos.x + (Math.random() - 0.5) * 16;
+        z = this.playerPos.z + (Math.random() - 0.5) * 16;
+        y = Math.min(WATER_LEVEL - 0.4, this.playerPos.y - 1.8 + Math.random() * 1.5);
+      }
       pos.setXYZ(i, x, y, z);
     }
     pos.needsUpdate = true;
@@ -1219,14 +1731,24 @@ export class GameEngine {
     this.multiplayer.dispose();
     this.clearRemotePlayers();
     this.localCharacter.dispose();
+    this.villagers.dispose();
     this.birds.dispose();
+    this.weatherAndFire.dispose();
     this.chunkManager.dispose();
     this.foliage.dispose();
     this.skyAndClouds.dispose();
+    this.postProcess.dispose();
+    this.sunShaftMat.dispose();
+    this.fpFlashlightMesh.geometry.dispose();
+    (this.fpFlashlightMesh.material as THREE.Material).dispose();
+    this.fpFlashlightBeam.geometry.dispose();
+    this.fpFlashlightBeamMat.dispose();
     this.textures.dispose();
     this.pmremEnvTex.dispose();
     this.motePoints.geometry.dispose();
     (this.motePoints.material as THREE.Material).dispose();
+    this.bubblePoints.geometry.dispose();
+    (this.bubblePoints.material as THREE.Material).dispose();
     this.burstPoints.geometry.dispose();
     (this.burstPoints.material as THREE.Material).dispose();
     this.audio.dispose();

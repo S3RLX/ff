@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Award, Home, Play, RotateCcw, Settings } from 'lucide-react';
+import { CreateWorldModal } from './components/CreateWorldModal';
+import { DebugPanelF3 } from './components/DebugPanelF3';
 import { GameHud } from './components/GameHud';
 import { MainMenu } from './components/MainMenu';
 import { SettingsModal } from './components/SettingsModal';
@@ -11,7 +13,10 @@ import {
   type GameSettings,
   type HudSnapshot,
   type TimePreset,
+  type WorldSlot,
 } from './game/types';
+
+const WORLDS_STORAGE_KEY = 'rimbara_worlds_v1';
 
 const INITIAL_HUD: HudSnapshot = {
   altitudeMeters: 1040,
@@ -22,6 +27,8 @@ const INITIAL_HUD: HudSnapshot = {
   yawRad: 0,
   speedKmh: 0,
   inWater: false,
+  underwater: false,
+  underwaterDepth: 0,
   activeChunks: 49,
   cachedDisposedChunks: 0,
   gpuGeometries: 0,
@@ -31,19 +38,72 @@ const INITIAL_HUD: HudSnapshot = {
   nearestBeaconDist: null,
   nearestBeaconBearing: null,
   canActivateBeacon: false,
+  nearbyVillager: null,
+  villagerCount: 0,
   stamina: 100,
   isSprinting: false,
   flashlightOn: false,
   batteryPct: 100,
   timeOfDayNormalized: 0.785,
   biomeLabel: 'Pine Valley',
+  biomeAtmosphereTag: 'Sunlit Resin Breeze',
+  weatherLabel: 'Clear Alpine',
+  activeFires: 0,
   pointerLocked: false,
   beacons: [],
   villages: [],
   remotePlayers: [],
+  characterLogs: [],
+  debug: {
+    fps: 60,
+    frameTimeMs: 16.6,
+    chunkX: 0,
+    chunkZ: 0,
+    chunkLocalX: 0,
+    chunkLocalZ: 0,
+    posY: 4,
+    pitchDeg: 0,
+    weatherLabel: 'Clear Alpine',
+    sunElevationDeg: 18,
+    activeFires: 0,
+    burnedTrees: 0,
+    lightningCount: 0,
+    particleCount: 260,
+    footIkLeft: 0,
+    footIkRight: 0,
+    distanceTraveledM: 0,
+    rendererMode: 'WebGL2 Renderer',
+    renderStyle: 'realistic',
+  },
 };
 
 const TIME_ORDER: TimePreset[] = ['dawn', 'morning', 'noon', 'golden', 'dusk', 'night'];
+
+function loadSavedWorlds(): WorldSlot[] {
+  try {
+    const raw = localStorage.getItem(WORLDS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return [
+    {
+      id: 'default-frontier',
+      name: 'Alpine Frontier',
+      seed: DEFAULT_SETTINGS.worldSeed,
+      terrainPreset: 'alpine',
+      gameMode: 'expedition',
+      weatherPreset: 'auto',
+      renderStyle: 'realistic',
+      timePreset: 'dusk',
+      createdAt: Date.now(),
+      lastPlayedAt: Date.now(),
+    },
+  ];
+}
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -52,6 +112,8 @@ export default function App() {
   const [phase, setPhase] = useState<GamePhase>('menu');
   const [settings, setSettings] = useState<GameSettings>(DEFAULT_SETTINGS);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [createWorldOpen, setCreateWorldOpen] = useState(false);
+  const [savedWorlds, setSavedWorlds] = useState<WorldSlot[]>(loadSavedWorlds);
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [webglLost, setWebglLost] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -65,6 +127,17 @@ export default function App() {
 
   const settingsOpenRef = useRef<boolean>(settingsOpen);
   settingsOpenRef.current = settingsOpen;
+
+  const createWorldOpenRef = useRef<boolean>(createWorldOpen);
+  createWorldOpenRef.current = createWorldOpen;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WORLDS_STORAGE_KEY, JSON.stringify(savedWorlds));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [savedWorlds]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -80,6 +153,9 @@ export default function App() {
             : `Ridge Beacon Ignited (${lit}/${target})`,
         );
       },
+      onVillagerTalk: (speaker, role, line) => {
+        setToast(`${speaker} (${role}): "${line}"`);
+      },
       onWebGlStatus: (lost) => setWebglLost(lost),
       onMultiplayerStatus: (connected, _selfId, count) => {
         setMpConnected(connected);
@@ -90,6 +166,12 @@ export default function App() {
         setChatMessages((prev) => [...prev.slice(-24), msg]),
       onSeedSync: (seed) =>
         setSettings((prev) => ({ ...prev, worldSeed: seed })),
+      onToggleDebugKey: () =>
+        setSettings((prev) => {
+          const next = { ...prev, showDebugPanel: !prev.showDebugPanel };
+          engineRef.current?.applySettings(next);
+          return next;
+        }),
     });
 
     engineRef.current = engine;
@@ -102,7 +184,7 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const id = window.setTimeout(() => setToast(null), 2800);
+    const id = window.setTimeout(() => setToast(null), 4200);
     return () => window.clearTimeout(id);
   }, [toast]);
 
@@ -113,9 +195,42 @@ export default function App() {
 
   const startGame = useCallback(() => {
     setSettingsOpen(false);
+    setCreateWorldOpen(false);
     setPhase('playing');
     engineRef.current?.setPhase('playing');
     engineRef.current?.requestPointerLock();
+  }, []);
+
+  const launchWorldSlot = useCallback(
+    (slot: WorldSlot, isNew = false) => {
+      if (isNew) {
+        setSavedWorlds((prev) => [slot, ...prev]);
+      } else {
+        setSavedWorlds((prev) =>
+          prev.map((w) => (w.id === slot.id ? { ...w, lastPlayedAt: Date.now() } : w)),
+        );
+      }
+      setSettings((prev) => {
+        const next: GameSettings = {
+          ...prev,
+          worldName: slot.name,
+          worldSeed: slot.seed,
+          terrainPreset: slot.terrainPreset,
+          gameMode: slot.gameMode,
+          weatherPreset: slot.weatherPreset,
+          renderStyle: slot.renderStyle,
+          timePreset: slot.timePreset,
+        };
+        engineRef.current?.applySettings(next);
+        return next;
+      });
+      startGame();
+    },
+    [startGame],
+  );
+
+  const deleteWorldSlot = useCallback((id: string) => {
+    setSavedWorlds((prev) => prev.filter((w) => w.id !== id));
   }, []);
 
   const pauseGame = useCallback(() => {
@@ -125,6 +240,7 @@ export default function App() {
 
   const resumeGame = useCallback(() => {
     setSettingsOpen(false);
+    setCreateWorldOpen(false);
     setPhase('playing');
     engineRef.current?.setPhase('playing');
     engineRef.current?.requestPointerLock();
@@ -132,6 +248,7 @@ export default function App() {
 
   const returnToMenu = useCallback(() => {
     setSettingsOpen(false);
+    setCreateWorldOpen(false);
     setPhase('menu');
     engineRef.current?.setPhase('menu');
   }, []);
@@ -154,6 +271,14 @@ export default function App() {
     });
   }, []);
 
+  const toggleDebugPanel = useCallback(() => {
+    setSettings((prev) => {
+      const next = { ...prev, showDebugPanel: !prev.showDebugPanel };
+      engineRef.current?.applySettings(next);
+      return next;
+    });
+  }, []);
+
   const playUiClick = useCallback(() => {
     engineRef.current?.playUiSound();
   }, []);
@@ -163,6 +288,10 @@ export default function App() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
 
       if (e.code === 'Escape') {
+        if (createWorldOpenRef.current) {
+          setCreateWorldOpen(false);
+          return;
+        }
         if (settingsOpenRef.current) {
           setSettingsOpen(false);
           return;
@@ -175,7 +304,8 @@ export default function App() {
       } else if (
         (e.code === 'Enter' || e.code === 'Space') &&
         phaseRef.current === 'menu' &&
-        !settingsOpenRef.current
+        !settingsOpenRef.current &&
+        !createWorldOpenRef.current
       ) {
         e.preventDefault();
         startGame();
@@ -190,7 +320,7 @@ export default function App() {
       <div
         ref={mountRef}
         onClick={() => {
-          if (phase === 'playing' && !settingsOpen) {
+          if (phase === 'playing' && !settingsOpen && !createWorldOpen) {
             engineRef.current?.requestPointerLock();
           }
         }}
@@ -212,6 +342,7 @@ export default function App() {
         <MainMenu
           settings={settings}
           onStart={startGame}
+          onOpenCreateWorld={() => setCreateWorldOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
           onCycleTime={cycleTimePreset}
           onUpdateSettings={handleSettingsChange}
@@ -220,20 +351,25 @@ export default function App() {
       )}
 
       {phase === 'playing' && (
-        <GameHud
-          hud={hud}
-          sampler={engineRef.current?.sampler ?? null}
-          showMinimap={settings.showMinimap}
-          muted={settings.muted}
-          multiplayerEnabled={settings.multiplayerEnabled}
-          mpConnected={mpConnected}
-          mpPlayerCount={mpPlayerCount}
-          chatMessages={chatMessages}
-          onSendChat={(text) => engineRef.current?.sendChat(text)}
-          onToggleMute={toggleMute}
-          onPause={pauseGame}
-          onLockPointer={() => engineRef.current?.requestPointerLock()}
-        />
+        <>
+          <GameHud
+            hud={hud}
+            sampler={engineRef.current?.sampler ?? null}
+            showMinimap={settings.showMinimap}
+            showDebugPanel={settings.showDebugPanel}
+            muted={settings.muted}
+            multiplayerEnabled={settings.multiplayerEnabled}
+            mpConnected={mpConnected}
+            mpPlayerCount={mpPlayerCount}
+            chatMessages={chatMessages}
+            onSendChat={(text) => engineRef.current?.sendChat(text)}
+            onToggleMute={toggleMute}
+            onToggleDebug={toggleDebugPanel}
+            onPause={pauseGame}
+            onLockPointer={() => engineRef.current?.requestPointerLock()}
+          />
+          {settings.showDebugPanel && <DebugPanelF3 hud={hud} settings={settings} />}
+        </>
       )}
 
       {toast && phase === 'playing' && (
@@ -252,7 +388,7 @@ export default function App() {
           <div className="w-full max-w-sm rounded-xl border border-white/12 bg-[#0d1512] p-6 shadow-2xl">
             <h2 className="font-display text-2xl font-semibold text-white">Expedition Paused</h2>
             <p className="mt-1 text-xs text-[#9cb0a5]">
-              {hud.biomeLabel} · {hud.beaconsLit} of {hud.beaconsTarget} beacons ignited
+              {settings.worldName} · {hud.biomeLabel} · {hud.beaconsLit}/{hud.beaconsTarget} beacons
             </p>
 
             <div className="mt-6 flex flex-col gap-2.5">
@@ -324,8 +460,8 @@ export default function App() {
               Ridge Network Restored
             </h2>
             <p className="mt-2 text-sm leading-relaxed text-[#b4c4bb]">
-              All {hud.beaconsTarget} alpine survey beacons are lit across the mountain frontier.
-              Continue roaming the endless procedural peaks and villages or start a fresh seed.
+              All {hud.beaconsTarget} alpine survey beacons are lit across {settings.worldName}.
+              Continue exploring or generate a fresh world seed.
             </p>
 
             <div className="mt-6 flex flex-col gap-2.5 sm:flex-row">
@@ -354,6 +490,17 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {createWorldOpen && (
+        <CreateWorldModal
+          worlds={savedWorlds}
+          onCreateAndPlay={(slot) => launchWorldSlot(slot, true)}
+          onSelectAndPlay={(slot) => launchWorldSlot(slot, false)}
+          onDeleteWorld={deleteWorldSlot}
+          onClose={() => setCreateWorldOpen(false)}
+          onPlayClick={playUiClick}
+        />
       )}
 
       {settingsOpen && (
