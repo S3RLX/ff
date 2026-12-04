@@ -1,0 +1,6 @@
+{
+  "name": "Rimbara — Alpine Frontier",
+  "description": "3D open-world alpine forest and mountain exploration game with procedural infinite chunks, atmospheric sky, volumetric clouds, and dynamic lighting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
